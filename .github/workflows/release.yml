@@ -1,0 +1,76 @@
+name: Build & Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build unsigned Windows installer
+        run: npm run dist
+
+      - name: Upload unsigned installer artifact
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer
+          path: |
+            dist-installer/MythicLogs-Uploader-Setup.exe
+            dist-installer/MythicLogs-Uploader-Setup.exe.blockmap
+            dist-installer/latest.yml
+
+      # Once SignPath Foundation approves this repository and SIGNPATH_API_TOKEN /
+      # SIGNPATH_ORGANIZATION_ID are configured in repo secrets, uncomment this step:
+      #
+      # - name: Sign installer via SignPath Foundation
+      #   uses: signpath/github-action-submit-signing-request@v3
+      #   with:
+      #     api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+      #     organization-id: '${{ secrets.SIGNPATH_ORGANIZATION_ID }}'
+      #     project-slug: 'mythiclogs-uploader'
+      #     signing-policy-slug: 'release-signing'
+      #     github-artifact-id: '${{ steps.upload-unsigned.outputs.artifact-id }}'
+      #     wait-for-completion: true
+      #     output-artifact-directory: './signed-output'
+      #
+      # - name: Update latest.yml for signed installer
+      #   shell: pwsh
+      #   run: |
+      #     $signedExe = "signed-output/MythicLogs-Uploader-Setup.exe"
+      #     Copy-Item $signedExe "dist-installer/MythicLogs-Uploader-Setup.exe" -Force
+      #     $size = (Get-Item "dist-installer/MythicLogs-Uploader-Setup.exe").Length
+      #     $sha512Bytes = [System.Security.Cryptography.SHA512]::Create().ComputeHash([System.IO.File]::ReadAllBytes((Resolve-Path "dist-installer/MythicLogs-Uploader-Setup.exe")))
+      #     $sha512 = [Convert]::ToBase64String($sha512Bytes)
+      #     $yml = Get-Content "dist-installer/latest.yml" -Raw
+      #     $yml = $yml -replace 'sha512: .*', "sha512: $sha512"
+      #     $yml = $yml -replace 'size: \d+', "size: $size"
+      #     Set-Content -Path "dist-installer/latest.yml" -Value $yml -NoNewline
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-installer/MythicLogs-Uploader-Setup.exe
+            dist-installer/MythicLogs-Uploader-Setup.exe.blockmap
+            dist-installer/latest.yml
+          generate_release_notes: true

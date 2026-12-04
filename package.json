@@ -1,0 +1,85 @@
+{
+  "name": "mythiclogs-uploader",
+  "version": "2.5.2",
+  "description": "MythicLogs Desktop Client & Real-time WoW Combat Log Uploader",
+  "license": "MIT",
+  "homepage": "https://mythiclogs.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MythicGamers/MythicLogs-Uploader.git"
+  },
+  "author": {
+    "name": "MythicGamers",
+    "url": "https://mythiclogs.com"
+  },
+  "private": false,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build --base=./",
+    "electron": "electron electron/main.cjs",
+    "dist": "npm run build && electron-builder --win nsis --publish never"
+  },
+  "main": "electron/main.cjs",
+  "build": {
+    "appId": "com.mythiclogs.desktop",
+    "productName": "MythicLogs Desktop Client",
+    "copyright": "Copyright © 2026 MythicGamers",
+    "directories": {
+      "output": "dist-installer",
+      "buildResources": "public"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "public/**/*"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "public/app-icon.ico"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "MythicGamers",
+        "repo": "MythicLogs-Uploader",
+        "releaseType": "release"
+      }
+    ],
+    "nsis": {
+      "artifactName": "MythicLogs-Uploader-Setup.exe",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": false,
+      "createStartMenuShortcut": false,
+      "shortcutName": "MythicLogs Uploader",
+      "include": "build/installer.nsh",
+      "installerIcon": "public/app-icon.ico",
+      "uninstallerIcon": "public/app-icon.ico",
+      "installerHeader": "public/installerHeader.bmp",
+      "installerHeaderIcon": "public/app-icon.ico",
+      "installerSidebar": "public/installerSidebar.bmp",
+      "uninstallerSidebar": "public/installerSidebar.bmp"
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.6.2",
+    "lucide-react": "^1.66.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/node": "^24.19.2",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "electron": "^45.2.3",
+    "electron-builder": "^26.18.0",
+    "tailwindcss": "^4.3.3",
+    "typescript": "~7.0.2",
+    "vite": "^8.3.5"
+  }
+}
