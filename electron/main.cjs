@@ -52,7 +52,8 @@ function initAutoUpdater() {
   if (!autoUpdater || !app.isPackaged) return;
 
   autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
+  // R5-A: Never install unsigned updates silently on quit — installing always requires an explicit click
+  autoUpdater.autoInstallOnAppQuit = false;
 
   autoUpdater.on('checking-for-update', () => {
     broadcastUpdateState({ status: 'checking', error: null });
@@ -149,9 +150,42 @@ let liveDecoder = null;
 let liveGeneration = 0;
 let liveUploadChain = Promise.resolve();
 let livePollTimer = null;
-let retryQueueTimer = null;
-let retryBackoffMs = 5000;
+let watcherRestartTimer = null;
+let watcherRestartBackoffMs = 2000;
+let isEncounterInProgress = false;
+let isUploadingLive = false;
+let retryQueue = null;
+let pathGuardModule = null;
 const retryQueueFilePath = path.join(app.getPath('userData'), 'live_retry_queue.json');
+
+async function getPathGuard() {
+  if (!pathGuardModule) {
+    pathGuardModule = await import(pathToFileURL(path.join(__dirname, 'pathGuard.mjs')).href);
+  }
+  return pathGuardModule;
+}
+
+async function ensureRetryQueue() {
+  if (retryQueue) return retryQueue;
+  const { createRetryQueue } = await import(pathToFileURL(path.join(__dirname, 'retryQueue.mjs')).href);
+  retryQueue = createRetryQueue({
+    filePath: retryQueueFilePath,
+    uploadFn: (item) => sendLivePullItem(item),
+    onDrop: (item, reason) => {
+      mainWindow?.webContents.send('combat:event', {
+        type: 'warn',
+        text: `Pull #${item.pull?.pullNumber || '?'} (${item.pull?.bossName || 'Boss'}) could not be uploaded: ${reason}`,
+      });
+    },
+    onAuthPaused: () => {
+      mainWindow?.webContents.send('combat:event', {
+        type: 'warn',
+        text: 'Sign-in expired — live retry queue paused until you sign in with Battle.net again.',
+      });
+    },
+  });
+  return retryQueue;
+}
 
 // Ensure only a single instance of MythicLogs Desktop Client runs at once
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -281,19 +315,36 @@ function getSafeRendererSettings(settings = appSettings) {
   };
 }
 
-// #12 + #20: Restrict log file mutation/open operations to local WoWCombatLog*.txt inside Logs folder
+// #12 + R12: Local path guard (checks both raw string and resolved win32/native paths for UNC / device prefixes)
 function isUncPath(p) {
-  return /^(\\\\|\/\/)/.test(String(p || '').trim());
+  if (typeof p !== 'string') return true;
+  const trimmed = p.trim();
+  if (!trimmed) return true;
+  if (/^([\\/]{2}|[\\/]\?[\\/]|[\\/]\.[\\/])/.test(trimmed)) return true;
+  if (/^(\\\\|\/\/)/.test(path.win32.resolve(trimmed))) return true;
+  if (/^(\\\\|\/\/)/.test(path.resolve(trimmed))) return true;
+  return false;
+}
+
+function assertSafeLocalPathSync(candidatePath) {
+  if (typeof candidatePath !== 'string' || !candidatePath.trim()) {
+    return { ok: false, error: 'A valid local file path is required.' };
+  }
+  if (isUncPath(candidatePath)) {
+    return { ok: false, error: 'Network (UNC) and Windows device paths are not allowed.' };
+  }
+  return { ok: true, resolved: path.resolve(candidatePath.trim()) };
 }
 
 function isAllowedCombatLogPath(candidatePath) {
-  if (!candidatePath || typeof candidatePath !== 'string') return false;
-  if (isUncPath(candidatePath)) return false;
-  const resolved = path.resolve(candidatePath);
-  const base = path.basename(resolved);
+  const safe = assertSafeLocalPathSync(candidatePath);
+  if (!safe.ok) return false;
+  const base = path.basename(safe.resolved);
   if (!/^wowcombatlog.*\.txt$/i.test(base)) return false;
-  const configuredDir = path.dirname(path.resolve(appSettings.logPath || defaultSettings.logPath));
-  const targetDir = path.dirname(resolved);
+  const safeCfg = assertSafeLocalPathSync(appSettings.logPath || defaultSettings.logPath);
+  if (!safeCfg.ok) return false;
+  const configuredDir = path.dirname(safeCfg.resolved);
+  const targetDir = path.dirname(safe.resolved);
   return targetDir.toLowerCase() === configuredDir.toLowerCase();
 }
 
@@ -317,6 +368,7 @@ function applyCertifiedAccount(uploaderToken, account) {
     nextKey = chosen ? chosen.key : 'personal';
   }
 
+  const prevBattleTag = appSettings.battleTag || '';
   appSettings.uploaderToken = uploaderToken;
   appSettings.battleTag = account?.battleTag || '';
   appSettings.certifiedGuilds = guilds;
@@ -324,6 +376,15 @@ function applyCertifiedAccount(uploaderToken, account) {
   appSettings.currentGuild = chosen ? chosen.guildName : 'Personal Log';
   appSettings.currentRealm = chosen ? chosen.realm : '';
   appSettings.currentRegion = chosen ? chosen.region : account?.region || 'EU';
+
+  // R4: If switching to a different Battle.net account, clear the previous account's retry queue & liveReport
+  if (prevBattleTag && appSettings.battleTag && prevBattleTag.toLowerCase() !== appSettings.battleTag.toLowerCase()) {
+    appSettings.liveReport = null;
+    if (retryQueue) retryQueue.clear();
+  } else {
+    // R4: Same account signed back in — resume any 401-paused retry queue items
+    void ensureRetryQueue().then((q) => q.resumeAfterAuth());
+  }
 
   if (chosen && Array.isArray(chosen.raidModes) && chosen.raidModes.length > 0) {
     if (!chosen.raidModes.includes(appSettings.selectedRaidMode)) {
@@ -732,6 +793,13 @@ function startWatcher(options = {}) {
   currentSessionName = options.sessionName || appSettings.sessionName || defaultSettings.sessionName;
   autoUploadEnabled = options.autoUpload !== undefined ? options.autoUpload : appSettings.autoLogging;
 
+  const safeStart = assertSafeLocalPathSync(filePath);
+  if (!safeStart.ok) {
+    updateTrayMenuFn?.(false);
+    return { success: false, watching: false, error: safeStart.error };
+  }
+  filePath = safeStart.resolved;
+
   const dirPath = path.dirname(filePath);
   // If pointing to default WoWCombatLog.txt or missing file, auto-pick newest timestamped WoWCombatLog-*.txt in dir
   if (!fs.existsSync(filePath) || path.basename(filePath).toLowerCase() === 'wowcombatlog.txt') {
@@ -757,9 +825,10 @@ function startWatcher(options = {}) {
           startWatcher({ filePath: candidatePath, sessionName: currentSessionName, autoUpload: autoUploadEnabled });
         }
       });
-      // #11: Prevent uncaught error if Logs folder is renamed or removed
+      // #11 + R14: Recover automatically if Logs folder is renamed or temporarily unavailable
       dirWatcher.on('error', (err) => {
         console.warn('Directory watcher error:', err?.message || err);
+        scheduleWatcherRestart(filePath, err?.message || 'Logs folder watcher error');
       });
     }
 
@@ -774,7 +843,9 @@ function startWatcher(options = {}) {
       });
       activeWatcher.on('error', (err) => {
         console.warn('File watcher error:', err?.message || err);
+        scheduleWatcherRestart(filePath, err?.message || 'Combat log file watcher error');
       });
+      watcherRestartBackoffMs = 2000;
       // #11: 2-second poll fallback so Windows buffered file writes never stall live tailing
       if (livePollTimer) clearInterval(livePollTimer);
       livePollTimer = setInterval(() => {
@@ -821,18 +892,72 @@ function startWatcher(options = {}) {
   }
 }
 
-// Reads what is already in the log (without uploading its pulls) so the parser knows the
-// zone, the map and spell names, then switches to live mode.
+// R14: Close broken watchers and auto-restart with exponential backoff
+function scheduleWatcherRestart(targetFilePath, reason) {
+  stopWatcher();
+  mainWindow?.webContents.send('watcher:status', {
+    watching: false,
+    restarting: true,
+    error: `${reason} — retrying automatically...`,
+  });
+  if (watcherRestartTimer) clearTimeout(watcherRestartTimer);
+  const delay = watcherRestartBackoffMs;
+  watcherRestartBackoffMs = Math.min(30000, watcherRestartBackoffMs * 2);
+  watcherRestartTimer = setTimeout(() => {
+    watcherRestartTimer = null;
+    startWatcher({ filePath: targetFilePath, sessionName: currentSessionName, autoUpload: autoUploadEnabled });
+  }, delay);
+}
+
+// R11: Fast priming for multi-GB logs — cheaply scan for zone + last unmatched ENCOUNTER_START byte offset,
+// and only parse from that offset if a boss pull is currently in progress.
 async function initLiveParser(filePath, primeBytes) {
   const generation = ++liveGeneration;
   liveReady = false;
   liveParser = null;
   liveRemainder = '';
   liveDecoder = new (require('string_decoder').StringDecoder)('utf8');
+  isEncounterInProgress = false;
   try {
     const core = await import(pathToFileURL(path.join(__dirname, 'combatLogCore.mjs')).href);
     if (generation !== liveGeneration) return;
-    // #11: Record in-progress pulls while priming, decide emission at ENCOUNTER_END, and drop finished pulls from RAM
+
+    let lastOpenEncounterOffset = -1;
+    let lastZoneLine = '';
+
+    if (primeBytes > 0) {
+      await new Promise((resolve) => {
+        let offset = 0;
+        let rest = Buffer.alloc(0);
+        const stream = fs.createReadStream(filePath, { start: 0, end: primeBytes - 1, highWaterMark: 1024 * 1024 });
+        stream.on('data', (chunk) => {
+          const buf = rest.length > 0 ? Buffer.concat([rest, chunk]) : chunk;
+          let lineStart = 0;
+          for (let i = 0; i < buf.length; i++) {
+            if (buf[i] === 0x0a) {
+              const lineStr = buf.subarray(lineStart, i).toString('utf8');
+              if (lineStr.includes('ZONE_CHANGE')) {
+                lastZoneLine = lineStr;
+              } else if (lineStr.includes('ENCOUNTER_START')) {
+                lastOpenEncounterOffset = offset + lineStart;
+              } else if (lineStr.includes('ENCOUNTER_END')) {
+                lastOpenEncounterOffset = -1;
+              }
+              lineStart = i + 1;
+            }
+          }
+          offset += lineStart;
+          rest = buf.subarray(lineStart);
+        });
+        stream.on('end', () => {
+          liveRemainder = rest.toString('utf8');
+          resolve();
+        });
+        stream.on('error', () => resolve());
+      });
+    }
+    if (generation !== liveGeneration) return;
+
     const parser = core.createCombatLogParser({
       shouldIncludePull: () => true,
       shouldEmitPull: () => !livePriming,
@@ -841,11 +966,21 @@ async function initLiveParser(filePath, primeBytes) {
         if (generation === liveGeneration) queueLivePull(pull, filePath);
       },
     });
+
     livePriming = true;
-    if (primeBytes > 0) {
+    if (lastZoneLine) parser.processLine(lastZoneLine);
+
+    // If a pull was already running when the app launched, parse ONLY from its ENCOUNTER_START offset
+    if (lastOpenEncounterOffset >= 0 && lastOpenEncounterOffset < primeBytes) {
+      isEncounterInProgress = true;
       await new Promise((resolve) => {
         let rest = '';
-        const stream = fs.createReadStream(filePath, { encoding: 'utf8', start: 0, end: primeBytes - 1, highWaterMark: 1024 * 1024 });
+        const stream = fs.createReadStream(filePath, {
+          encoding: 'utf8',
+          start: lastOpenEncounterOffset,
+          end: primeBytes - 1,
+          highWaterMark: 512 * 1024,
+        });
         stream.on('data', (chunk) => {
           const lines = (rest + chunk).split('\n');
           rest = lines.pop() || '';
@@ -862,7 +997,7 @@ async function initLiveParser(filePath, primeBytes) {
     livePriming = false;
     liveParser = parser;
     liveReady = true;
-    // Pick up anything written while the file was being read.
+    // Pick up anything written while the file was being scanned.
     readNewLines(filePath);
   } catch (err) {
     console.error('Live parser failed to start:', err);
@@ -870,146 +1005,72 @@ async function initLiveParser(filePath, primeBytes) {
   }
 }
 
-function loadRetryQueue() {
-  try {
-    if (fs.existsSync(retryQueueFilePath)) {
-      const parsed = JSON.parse(fs.readFileSync(retryQueueFilePath, 'utf8'));
-      return Array.isArray(parsed) ? parsed : [];
-    }
-  } catch {}
-  return [];
-}
-
-function saveRetryQueue(items) {
-  try {
-    fs.mkdirSync(path.dirname(retryQueueFilePath), { recursive: true });
-    fs.writeFileSync(retryQueueFilePath, JSON.stringify(items.slice(-25)), 'utf8');
-  } catch {}
-}
-
-function enqueueRetryPull(pull, filePath) {
-  const queue = loadRetryQueue();
-  queue.push({ pull, filePath, queuedAt: Date.now() });
-  saveRetryQueue(queue);
-  scheduleRetryFlush();
-}
-
-function scheduleRetryFlush() {
-  if (retryQueueTimer) return;
-  retryQueueTimer = setTimeout(() => {
-    retryQueueTimer = null;
-    void flushRetryQueue();
-  }, retryBackoffMs);
-}
-
-async function flushRetryQueue() {
-  if (!appSettings.uploaderToken) return;
-  const queue = loadRetryQueue();
-  if (queue.length === 0) {
-    retryBackoffMs = 5000;
-    return;
-  }
-  const remaining = [];
-  for (let i = 0; i < queue.length; i++) {
-    const item = queue[i];
-    const ok = await uploadLivePull(item.pull, item.filePath, { fromRetryQueue: true });
-    if (!ok) {
-      remaining.push(...queue.slice(i));
-      break;
-    }
-  }
-  saveRetryQueue(remaining);
-  if (remaining.length > 0) {
-    retryBackoffMs = Math.min(60000, retryBackoffMs * 2);
-    scheduleRetryFlush();
-  } else {
-    retryBackoffMs = 5000;
-  }
-}
-
-function queueLivePull(pull, filePath) {
-  liveUploadChain = liveUploadChain.then(() => uploadLivePull(pull, filePath)).catch((err) => {
-    console.error('Live pull upload failed:', err);
-  });
-}
-
-async function uploadLivePull(pull, filePath, opts = {}) {
-  const outcome = pull.isKill ? 'Defeated (Kill)' : `Wipe at ${pull.wipePercentage ?? '?'}%`;
-  if (!autoUploadEnabled && !opts.fromRetryQueue) return true;
-  if (!appSettings.uploaderToken) {
-    mainWindow?.webContents.send('combat:event', {
-      type: 'warn',
-      text: `${pull.bossName} pull ${pull.pullNumber} was not sent: sign in with Battle.net to log live.`,
-    });
-    return false;
-  }
-
-  const certGuild = getActiveCertifiedGuild();
-  const targetGuild = certGuild ? certGuild.guildName : 'Personal Log';
-  const targetRealm = certGuild ? certGuild.realm : '';
-  const targetRegion = certGuild ? certGuild.region : appSettings.currentRegion || 'EU';
-
-  const raid = resolveRaidZoneFromBoss(pull.bossName);
-  if (raid) pull.zoneName = raid;
-  pull.players.forEach((pl) => {
-    if (!pl.realm) pl.realm = targetRealm || '';
-  });
-
-  // One report per combat log file and session title; survives an app restart.
+// R4: Client generates live reportId once per session so retries never split a raid night into duplicate reports
+function getOrCreateLiveReportId(filePath, sessionName, targetGuild) {
   const saved = appSettings.liveReport;
-  const reuseId =
-    saved && saved.filePath === filePath && saved.sessionName === currentSessionName && saved.guild === targetGuild ? saved.id : undefined;
+  if (
+    saved &&
+    saved.id &&
+    saved.filePath === filePath &&
+    saved.sessionName === sessionName &&
+    saved.guild === targetGuild
+  ) {
+    return saved.id;
+  }
+  const newId = `ml-${crypto.randomBytes(6).toString('hex')}`;
+  appSettings.liveReport = { id: newId, filePath, sessionName, guild: targetGuild };
+  saveSettings(appSettings);
+  return newId;
+}
 
+async function sendLivePullItem(item) {
+  const { pull, filePath, reportId, sessionName, guild, realm, region, raidMode, visibility, logDate } = item;
+  const outcome = pull.isKill ? 'Defeated (Kill)' : `Wipe at ${pull.wipePercentage ?? '?'}%`;
+  if (!appSettings.uploaderToken) {
+    return { ok: false, status: 401, error: 'Sign in with Battle.net to log live.' };
+  }
+  isUploadingLive = true;
   try {
     const res = await fetch(`${SITE_BASE_URL}/api/desktop/upload`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${appSettings.uploaderToken}` },
       body: JSON.stringify({
-        reportId: reuseId,
-        reportTitle: currentSessionName,
-        guild: targetGuild,
-        realm: targetRealm,
-        region: targetRegion,
-        raidMode: appSettings.selectedRaidMode,
-        visibility: appSettings.selectedVisibility,
+        reportId,
+        reportTitle: sessionName,
+        guild,
+        realm,
+        region,
+        raidMode,
+        visibility,
         livePull: pull,
         liveMeta: {
           zone: pull.zoneName,
-          // The raid night is the date in the log, even when a pull ends after midnight.
-          date: ((liveParser && liveParser.logDate) || new Date()).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+          date: logDate,
         },
       }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.success || !data.report?.id) {
-      if (res.status >= 500 && !opts.fromRetryQueue) {
-        enqueueRetryPull(pull, filePath);
-      }
-      mainWindow?.webContents.send('combat:event', {
-        type: 'warn',
-        text: `Live upload of ${pull.bossName} pull ${pull.pullNumber} failed: ${data.error || 'HTTP ' + res.status}${res.status >= 500 ? ' (queued for retry)' : ''}`,
-      });
-      return false;
+      return { ok: false, status: res.status, error: data.error || `HTTP ${res.status}` };
     }
 
-    const reportId = data.report.id;
-    const reportUrl = `${SITE_BASE_URL}/report/${encodeURIComponent(reportId)}`;
-    appSettings.liveReport = { id: reportId, filePath, sessionName: currentSessionName, guild: targetGuild };
+    const confirmedId = data.report.id;
+    const reportUrl = `${SITE_BASE_URL}/report/${encodeURIComponent(confirmedId)}`;
     const record = {
-      id: reportId,
-      title: currentSessionName,
-      fileName: path.basename(filePath),
-      guild: targetGuild,
+      id: confirmedId,
+      title: sessionName,
+      fileName: path.basename(filePath || 'WoWCombatLog.txt'),
+      guild,
       certifiedIdentity: data.certifiedIdentity || '',
-      raidMode: appSettings.selectedRaidMode,
-      visibility: appSettings.selectedVisibility,
+      raidMode,
+      visibility,
       pullsCount: data.report.pullsCount,
       killsCount: data.report.killsCount,
       reportUrl,
       uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
     const existingUploads = Array.isArray(appSettings.recentUploads) ? appSettings.recentUploads : [];
-    appSettings.recentUploads = [record, ...existingUploads.filter((u) => u.id !== reportId)].slice(0, 20);
+    appSettings.recentUploads = [record, ...existingUploads.filter((u) => u.id !== confirmedId)].slice(0, 20);
     saveSettings(appSettings);
 
     mainWindow?.webContents.send('combat:fight-uploaded', {
@@ -1018,8 +1079,8 @@ async function uploadLivePull(pull, filePath, opts = {}) {
       difficulty: pull.difficulty,
       isKill: pull.isKill,
       outcome,
-      guild: targetGuild,
-      sessionName: currentSessionName,
+      guild,
+      sessionName,
       time: new Date().toLocaleTimeString(),
       reportUrl,
     });
@@ -1028,21 +1089,57 @@ async function uploadLivePull(pull, filePath, opts = {}) {
     if (Notification.isSupported()) {
       new Notification({
         title: pull.isKill ? `${pull.bossName} Defeated!` : `${pull.bossName} — ${outcome}`,
-        body: `Pull #${pull.pullNumber} added to the live report (${targetGuild})`,
+        body: `Pull #${pull.pullNumber} added to the live report (${guild})`,
       }).show();
     }
-    return true;
+    return { ok: true, status: 200 };
   } catch (err) {
-    // #11: Network blip — persist pull to disk retry queue so raid data is never lost
-    if (!opts.fromRetryQueue) {
-      enqueueRetryPull(pull, filePath);
-    }
-    mainWindow?.webContents.send('combat:event', {
-      type: 'warn',
-      text: `Live upload of ${pull.bossName} pull ${pull.pullNumber} failed (${err instanceof Error ? err.message : 'network error'}) — queued for retry.`,
-    });
-    return false;
+    return { ok: false, status: 0, error: err instanceof Error ? err.message : 'network error' };
+  } finally {
+    isUploadingLive = false;
   }
+}
+
+function queueLivePull(pull, filePath) {
+  isEncounterInProgress = false;
+  liveUploadChain = liveUploadChain
+    .then(async () => {
+      if (!autoUploadEnabled) return;
+      const certGuild = getActiveCertifiedGuild();
+      const targetGuild = certGuild ? certGuild.guildName : 'Personal Log';
+      const targetRealm = certGuild ? certGuild.realm : '';
+      const targetRegion = certGuild ? certGuild.region : appSettings.currentRegion || 'EU';
+      const raid = resolveRaidZoneFromBoss(pull.bossName);
+      if (raid) pull.zoneName = raid;
+      pull.players.forEach((pl) => {
+        if (!pl.realm) pl.realm = targetRealm || '';
+      });
+      const reportId = getOrCreateLiveReportId(filePath, currentSessionName, targetGuild);
+      const logDate = ((liveParser && liveParser.logDate) || new Date()).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      });
+      const item = {
+        pull,
+        filePath,
+        reportId,
+        sessionName: currentSessionName,
+        guild: targetGuild,
+        realm: targetRealm,
+        region: targetRegion,
+        raidMode: appSettings.selectedRaidMode,
+        visibility: appSettings.selectedVisibility,
+        logDate,
+        accountKey: (appSettings.battleTag || '').toLowerCase(),
+      };
+      const q = await ensureRetryQueue();
+      q.enqueue(item);
+      await q.flush();
+    })
+    .catch((err) => {
+      console.error('Live pull queue error:', err);
+    });
 }
 
 function stopWatcher() {
@@ -1113,6 +1210,7 @@ function readNewLines(filePath) {
         if (liveParser) liveParser.processLine(line);
 
         if (line.includes('ENCOUNTER_START')) {
+          isEncounterInProgress = true;
           const parts = line.split(',');
           const bossName = parts[2]?.replace(/"/g, '') || 'Unknown Boss';
           const difficultyText = difficultyLabelFromId(parts[3]);
@@ -1395,6 +1493,7 @@ ipcMain.handle('auth:start-bnet', async () => {
       };
     }
     const deviceCode = data.deviceCode;
+    const userCode = data.userCode || '';
     if (!deviceCode) {
       return { ok: false, error: 'Missing device handshake code from server.' };
     }
@@ -1440,7 +1539,7 @@ ipcMain.handle('auth:start-bnet', async () => {
       }
     }, 2000);
 
-    return { ok: true, polling: true };
+    return { ok: true, polling: true, userCode };
   } catch (err) {
     return {
       ok: false,
@@ -1504,6 +1603,16 @@ ipcMain.handle('auth:refresh', async () => {
 
 ipcMain.handle('auth:logout', () => {
   stopBnetPolling();
+  // R2: Revoke desktop token on server (leaves web sessions intact)
+  if (appSettings.uploaderToken) {
+    fetch(`${SITE_BASE_URL}/api/bnet/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${appSettings.uploaderToken}` },
+    }).catch(() => {});
+  }
+  // R4: Clear retry queue & liveReport when logging out
+  if (retryQueue) retryQueue.clear();
+  appSettings.liveReport = null;
   appSettings.uploaderToken = '';
   appSettings.battleTag = '';
   appSettings.certifiedGuilds = [];
@@ -1541,6 +1650,15 @@ ipcMain.handle('app:save-settings', (_event, newSettings) => {
       if (ALLOWED_RENDERER_SETTING_KEYS.has(key)) {
         safePatch[key] = newSettings[key];
       }
+    }
+  }
+  if (safePatch.logPath !== undefined) {
+    // R12: Validate logPath is a safe local path (no UNC / device prefixes)
+    const safeLog = assertSafeLocalPathSync(safePatch.logPath);
+    if (!safeLog.ok) {
+      delete safePatch.logPath;
+    } else {
+      safePatch.logPath = safeLog.resolved;
     }
   }
   if (safePatch.selectedGuildKey !== undefined) {
@@ -1624,12 +1742,18 @@ ipcMain.handle('app:browse-log-folder', async () => {
 });
 
 ipcMain.handle('app:inspect-log-file', async (_event, filePath) => {
-  return inspectLogFile(filePath || appSettings.logPath);
+  const safe = assertSafeLocalPathSync(filePath || appSettings.logPath);
+  if (!safe.ok) return { success: false, error: safe.error };
+  return inspectLogFile(safe.resolved);
 });
 
 ipcMain.handle('app:upload-log-file', async (_event, payload) => {
-  const targetPath = payload?.filePath || appSettings.logPath;
-  if (!targetPath || !fs.existsSync(targetPath)) {
+  const safeTarget = assertSafeLocalPathSync(payload?.filePath || appSettings.logPath);
+  if (!safeTarget.ok) {
+    return { success: false, error: safeTarget.error };
+  }
+  const targetPath = safeTarget.resolved;
+  if (!fs.existsSync(targetPath)) {
     return { success: false, error: 'Selected combat log file could not be read from disk.' };
   }
 
@@ -1779,6 +1903,13 @@ ipcMain.handle('app:purge-log-file', (_event, filePath) => {
   return { success: false, error: 'WoWCombatLog.txt does not exist yet at that path.' };
 });
 
+ipcMain.handle('app:clear-recent-uploads', () => {
+  // R17: Dedicated IPC so "Clear history" persists across restarts
+  appSettings.recentUploads = [];
+  saveSettings(appSettings);
+  return { success: true };
+});
+
 ipcMain.handle('app:open-folder', (_event, targetPath) => {
   const resolved = targetPath || appSettings.logPath;
   if (!resolved) return { success: false, error: 'No path configured.' };
@@ -1808,10 +1939,20 @@ ipcMain.handle('updater:check', async () => {
   return triggerUpdateCheck();
 });
 
-ipcMain.handle('updater:install', () => {
+ipcMain.handle('updater:install', async () => {
   if (!autoUpdater || !app.isPackaged) {
     return { ok: false, error: 'Updater not active.' };
   }
+  // R5-A: Check downloaded state BEFORE stopping anything
+  if (updateState.status !== 'downloaded') {
+    return { ok: false, error: 'No downloaded update is ready to install yet.' };
+  }
+  // R5-A: Never interrupt an active boss pull or in-flight upload
+  if (isEncounterInProgress || isUploadingLive) {
+    return { ok: false, error: 'Finish the current pull and upload before installing the update.' };
+  }
+  // Wait briefly for any queued upload chain to settle (max 5s)
+  await Promise.race([liveUploadChain.catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
   isQuitting = true;
   stopBnetPolling();
   stopWatcher();
@@ -1865,7 +2006,9 @@ if (gotSingleInstanceLock) {
     updateWindowsStartupRegistry(appSettings.openAtLogin, appSettings.openMinimized);
     initAutoUpdater();
     if (appSettings.uploaderToken) {
-      setTimeout(() => void flushRetryQueue(), 6000);
+      setTimeout(() => {
+        void ensureRetryQueue().then((q) => q.flush());
+      }, 6000);
     }
 
     app.on('activate', () => {

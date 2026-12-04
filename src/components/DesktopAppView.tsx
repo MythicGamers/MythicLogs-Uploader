@@ -130,7 +130,7 @@ interface ElectronBridge {
   saveSettings?: (s: Record<string, unknown>) => Promise<Record<string, unknown>>;
   setStartupSettings?: (openAtLogin: boolean, openMinimized: boolean) => Promise<{ success: boolean }>;
   setMinimizeOnClose?: (enabled: boolean) => Promise<{ success: boolean }>;
-  startBnetAuth?: () => Promise<{ ok: boolean; polling?: boolean; error?: string }>;
+  startBnetAuth?: () => Promise<{ ok: boolean; polling?: boolean; userCode?: string; error?: string }>;
   cancelBnetAuth?: () => Promise<{ ok: boolean }>;
   applyUploaderToken?: (token: string) => Promise<{
     ok: boolean;
@@ -183,6 +183,7 @@ interface ElectronBridge {
   updateSessionName?: (name: string) => Promise<{ success: boolean; sessionName: string }>;
   splitLogFile?: (filePath: string) => Promise<{ success: boolean; archivedPath?: string; error?: string }>;
   purgeLogFile?: (filePath: string) => Promise<{ success: boolean; error?: string }>;
+  clearRecentUploads?: () => Promise<{ success: boolean }>;
   openFolder?: (dirPath: string) => Promise<{ success: boolean; opened?: string; error?: string }>;
   openExternal?: (url: string) => Promise<boolean>;
   getUpdateState?: () => Promise<UpdateStatePayload>;
@@ -245,6 +246,7 @@ export const DesktopAppView: React.FC = () => {
   const [certifiedGuilds, setCertifiedGuilds] = useState<CertifiedGuildInfo[]>([]);
   const [selectedGuildKey, setSelectedGuildKey] = useState<string>('personal');
   const [isPollingBnet, setIsPollingBnet] = useState(false);
+  const [bnetUserCode, setBnetUserCode] = useState('');
   const [isRefreshingAuth, setIsRefreshingAuth] = useState(false);
   const [showKeyInput, setShowKeyInput] = useState(false);
   const [uploaderKeyDraft, setUploaderKeyDraft] = useState('');
@@ -282,7 +284,7 @@ export const DesktopAppView: React.FC = () => {
   const [manualMessage, setManualMessage] = useState<{ type: 'ok' | 'err'; text: string; url?: string } | null>(null);
   const [updateState, setUpdateState] = useState<UpdateStatePayload>({
     status: 'idle',
-    currentVersion: '2.5.3',
+    currentVersion: '2.5.4',
     version: null,
     percent: 0,
     error: null,
@@ -312,9 +314,12 @@ export const DesktopAppView: React.FC = () => {
     }
   };
 
-  const handleInstallUpdate = () => {
+  const handleInstallUpdate = async () => {
     const api = getElectron();
-    api?.installUpdate?.();
+    const res = await api?.installUpdate?.();
+    if (res && !res.ok && res.error) {
+      setUpdateState((prev) => ({ ...prev, error: res.error || 'Unable to install update right now.' }));
+    }
   };
 
   // Live Console Feed
@@ -323,7 +328,7 @@ export const DesktopAppView: React.FC = () => {
       id: 'init-1',
       time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
       type: 'info',
-      text: 'MythicLogs Desktop Client v2.5.3 ready.',
+      text: 'MythicLogs Desktop Client v2.5.4 ready.',
     },
   ]);
 
@@ -547,19 +552,24 @@ export const DesktopAppView: React.FC = () => {
   }, []);
 
   // Battle.net Certification Handlers
-  const handleStartBnetAuth = async () => {
+    const handleStartBnetAuth = async () => {
     setAuthNotice(null);
     setIsPollingBnet(true);
+    setBnetUserCode('');
     const res = await getElectron()?.startBnetAuth?.();
     if (!res?.ok) {
       setIsPollingBnet(false);
+      setBnetUserCode('');
       setAuthNotice({ type: 'err', text: res?.error || 'Could not start Battle.net sign-in.' });
+    } else if (res.userCode) {
+      setBnetUserCode(res.userCode);
     }
   };
 
   const handleCancelBnetAuth = async () => {
     await getElectron()?.cancelBnetAuth?.();
     setIsPollingBnet(false);
+    setBnetUserCode('');
   };
 
   const handleApplyKey = async () => {
@@ -1079,7 +1089,7 @@ export const DesktopAppView: React.FC = () => {
             </div>
 
             <div className="text-[10px] text-[#6c7489] pt-0.5 flex items-center justify-between gap-2">
-              <span>Version: {updateState.currentVersion || '2.5.3'}.x64</span>
+              <span>Version: {updateState.currentVersion || '2.5.4'}.x64</span>
               <button
                 onClick={updateState.status === 'downloaded' ? handleInstallUpdate : handleCheckForUpdates}
                 disabled={updateState.status === 'checking' || updateState.status === 'downloading'}
@@ -1948,6 +1958,16 @@ export const DesktopAppView: React.FC = () => {
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         <span>Complete login in browser...</span>
                       </div>
+                      {bnetUserCode && (
+                        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-center space-y-0.5">
+                          <span className="text-[10px] uppercase tracking-wider font-bold text-amber-300/90 block">
+                            Type this code on mythiclogs.com
+                          </span>
+                          <span className="text-base font-black tracking-[0.22em] text-white font-mono select-all block">
+                            {bnetUserCode}
+                          </span>
+                        </div>
+                      )}
                       <button
                         onClick={handleCancelBnetAuth}
                         className="w-full text-[11px] text-[#8b93a7] hover:text-white py-0.5 cursor-pointer"
@@ -2016,7 +2036,7 @@ export const DesktopAppView: React.FC = () => {
                   <button
                     onClick={() => {
                       setActivityFeed([]);
-                      getElectron()?.saveSettings?.({ recentUploads: [] });
+                      getElectron()?.clearRecentUploads?.();
                     }}
                     className="text-[10px] font-semibold normal-case text-[#7e879b] hover:text-zinc-200 cursor-pointer"
                   >

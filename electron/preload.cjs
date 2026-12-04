@@ -42,6 +42,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Log File Maintenance
   splitLogFile: (filePath) => ipcRenderer.invoke('app:split-log-file', filePath),
   purgeLogFile: (filePath) => ipcRenderer.invoke('app:purge-log-file', filePath),
+  clearRecentUploads: () => ipcRenderer.invoke('app:clear-recent-uploads'),
   openFolder: (dirPath) => ipcRenderer.invoke('app:open-folder', dirPath),
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
 
