@@ -284,7 +284,7 @@ export const DesktopAppView: React.FC = () => {
   const [manualMessage, setManualMessage] = useState<{ type: 'ok' | 'err'; text: string; url?: string } | null>(null);
   const [updateState, setUpdateState] = useState<UpdateStatePayload>({
     status: 'idle',
-    currentVersion: '2.5.4',
+    currentVersion: '2.5.5',
     version: null,
     percent: 0,
     error: null,
@@ -328,7 +328,7 @@ export const DesktopAppView: React.FC = () => {
       id: 'init-1',
       time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
       type: 'info',
-      text: 'MythicLogs Desktop Client v2.5.4 ready.',
+      text: 'MythicLogs Desktop Client v2.5.5 ready.',
     },
   ]);
 
@@ -1089,7 +1089,7 @@ export const DesktopAppView: React.FC = () => {
             </div>
 
             <div className="text-[10px] text-[#6c7489] pt-0.5 flex items-center justify-between gap-2">
-              <span>Version: {updateState.currentVersion || '2.5.4'}.x64</span>
+              <span>Version: {updateState.currentVersion || '2.5.5'}.x64</span>
               <button
                 onClick={updateState.status === 'downloaded' ? handleInstallUpdate : handleCheckForUpdates}
                 disabled={updateState.status === 'checking' || updateState.status === 'downloading'}

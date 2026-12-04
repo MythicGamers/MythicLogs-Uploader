@@ -1,24 +1,34 @@
 /**
- * R4: Atomic, lock-guarded, disk-backed retry queue for live combat log pulls.
+ * R4 / C3 / #8 / #9: Atomic, lock-guarded, disk-backed retry queue for live combat log pulls.
  * - Single in-memory queue + isFlushing lock (never double-sends or overwrites enqueues during flush)
  * - Atomic disk persistence (write temp file + rename)
- * - Keyed by pull.id; each item carries its own reportId/session/guild/realm/region/logDate/accountKey
+ * - Composite key `reportId::pullId` so pulls from separate raids never collide (#8)
+ * - Default cap 200 pulls with explicit onDrop notification if evicted (C3)
+ * - Never strips pull.replay; stores replay blobs in per-item sidecar files on disk and cleans up after delivery (#9)
  * - 5xx / network -> backoff retry; 401 -> pause until resumeAfterAuth(); 400/403/413 -> drop & notify
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
+
+export function getRetryItemKey(item) {
+  const reportId = String(item?.reportId || 'default');
+  const pullId = String(item?.pull?.id || '');
+  return `${reportId}::${pullId}`;
+}
 
 export function createRetryQueue({
   filePath,
   uploadFn,
   onDrop = () => {},
   onAuthPaused = () => {},
-  maxItems = 25,
+  maxItems = 200,
   initialBackoffMs = 5000,
   maxBackoffMs = 60000,
   scheduleTimer = setTimeout,
   clearTimer = clearTimeout,
 }) {
+  const replayDir = filePath ? `${filePath}.replays` : '';
   let items = loadFromDisk(filePath);
   let isFlushing = false;
   let isPausedForAuth = false;
@@ -38,6 +48,74 @@ export function createRetryQueue({
     return [];
   }
 
+  function sidecarFileForKey(key) {
+    if (!replayDir) return '';
+    const hash = crypto.createHash('sha1').update(String(key)).digest('hex');
+    return path.join(replayDir, `${hash}.json`);
+  }
+
+  function writeReplaySidecar(key, replay) {
+    if (!replayDir || !replay) return '';
+    try {
+      fs.mkdirSync(replayDir, { recursive: true });
+      const target = sidecarFileForKey(key);
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(replay), 'utf8');
+      fs.renameSync(tmp, target);
+      return path.basename(target);
+    } catch {
+      return '';
+    }
+  }
+
+  function readReplaySidecar(sidecarName) {
+    if (!replayDir || !sidecarName) return null;
+    try {
+      const target = path.join(replayDir, path.basename(String(sidecarName)));
+      if (fs.existsSync(target)) {
+        return JSON.parse(fs.readFileSync(target, 'utf8'));
+      }
+    } catch {
+      // Best-effort read
+    }
+    return null;
+  }
+
+  function deleteReplaySidecar(item) {
+    if (!replayDir || !item?._replaySidecar) return;
+    try {
+      const target = path.join(replayDir, path.basename(String(item._replaySidecar)));
+      if (fs.existsSync(target)) fs.unlinkSync(target);
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+
+  function dehydrateForQueue(rawItem) {
+    const key = getRetryItemKey(rawItem);
+    const base = { ...rawItem, queuedAt: rawItem.queuedAt || Date.now() };
+    if (filePath && base.pull?.replay) {
+      const sidecar = writeReplaySidecar(key, base.pull.replay);
+      if (sidecar) {
+        const { replay: _moved, ...restPull } = base.pull;
+        return { ...base, pull: restPull, _replaySidecar: sidecar };
+      }
+    }
+    return base;
+  }
+
+  function hydrateForUpload(storedItem) {
+    if (!storedItem) return storedItem;
+    const { _replaySidecar, ...cleanItem } = storedItem;
+    if (_replaySidecar && !cleanItem.pull?.replay) {
+      const replay = readReplaySidecar(_replaySidecar);
+      if (replay) {
+        return { ...cleanItem, pull: { ...cleanItem.pull, replay } };
+      }
+    }
+    return cleanItem;
+  }
+
   function persist() {
     if (!filePath) return;
     try {
@@ -51,16 +129,6 @@ export function createRetryQueue({
     }
   }
 
-  function stripLargeReplay(item) {
-    try {
-      if (item?.pull?.replay && JSON.stringify(item).length > 512 * 1024) {
-        const { replay: _unused, ...restPull } = item.pull;
-        return { ...item, pull: restPull };
-      }
-    } catch {}
-    return item;
-  }
-
   function scheduleRetry() {
     if (timer || isPausedForAuth || items.length === 0) return;
     timer = scheduleTimer(() => {
@@ -71,14 +139,20 @@ export function createRetryQueue({
 
   function enqueue(rawItem) {
     if (!rawItem?.pull?.id) return;
-    const item = stripLargeReplay({ ...rawItem, queuedAt: rawItem.queuedAt || Date.now() });
-    const idx = items.findIndex((x) => x.pull?.id === item.pull.id);
+    const item = dehydrateForQueue(rawItem);
+    const key = getRetryItemKey(item);
+    const idx = items.findIndex((x) => getRetryItemKey(x) === key);
     if (idx >= 0) {
       items[idx] = item;
     } else {
       items.push(item);
       if (items.length > maxItems) {
-        items = items.slice(-maxItems);
+        const evicted = items.splice(0, items.length - maxItems);
+        for (const dropped of evicted) {
+          const hydratedDropped = hydrateForUpload(dropped);
+          deleteReplaySidecar(dropped);
+          onDrop(hydratedDropped, `Retry queue full (${maxItems} pulls) — please re-upload this combat log manually.`);
+        }
       }
     }
     persist();
@@ -94,8 +168,9 @@ export function createRetryQueue({
     isFlushing = true;
     try {
       while (items.length > 0 && !isPausedForAuth) {
-        const current = items[0];
-        const key = current.pull?.id;
+        const currentStored = items[0];
+        const key = getRetryItemKey(currentStored);
+        const current = hydrateForUpload(currentStored);
         let result;
         try {
           result = await uploadFn(current);
@@ -104,8 +179,9 @@ export function createRetryQueue({
         }
 
         if (result && result.ok) {
-          // Remove by key only — preserves any new items enqueued while awaiting uploadFn
-          items = items.filter((x) => x.pull?.id !== key);
+          // Remove by composite key only — preserves any new items enqueued while awaiting uploadFn
+          items = items.filter((x) => getRetryItemKey(x) !== key);
+          deleteReplaySidecar(currentStored);
           persist();
           backoffMs = initialBackoffMs;
           continue;
@@ -119,13 +195,14 @@ export function createRetryQueue({
         }
 
         if (status === 400 || status === 403 || status === 413) {
-          items = items.filter((x) => x.pull?.id !== key);
+          items = items.filter((x) => getRetryItemKey(x) !== key);
+          deleteReplaySidecar(currentStored);
           persist();
           onDrop(current, result?.error || `HTTP ${status}`);
           continue;
         }
 
-        // 5xx or network error -> keep item, back off and retry later
+        // 5xx or network error -> keep item + replay sidecar, back off and retry later
         backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
         scheduleRetry();
         break;
@@ -148,6 +225,9 @@ export function createRetryQueue({
     }
     isPausedForAuth = false;
     backoffMs = initialBackoffMs;
+    for (const item of items) {
+      deleteReplaySidecar(item);
+    }
     items = [];
     persist();
   }
@@ -157,7 +237,7 @@ export function createRetryQueue({
     flush,
     resumeAfterAuth,
     clear,
-    getItems: () => [...items],
+    getItems: () => items.map((x) => hydrateForUpload(x)),
     size: () => items.length,
     isPaused: () => isPausedForAuth,
   };

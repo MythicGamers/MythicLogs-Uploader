@@ -681,6 +681,35 @@ function createWindow() {
   });
 }
 
+// C4 / R5-A: Single shared safe-install guard used by both the in-app button and the system tray menu.
+// Never interrupts an active boss pull or in-flight live upload.
+async function performSafeUpdateInstall({ fromTray = false } = {}) {
+  if (!autoUpdater || !app.isPackaged) {
+    return { ok: false, error: 'Updater not active.' };
+  }
+  if (updateState.status !== 'downloaded') {
+    return { ok: false, error: 'No downloaded update is ready to install yet.' };
+  }
+  if (isEncounterInProgress || isUploadingLive) {
+    const msg = 'Update paused — finish the current boss pull so your live combat log is not interrupted.';
+    mainWindow?.webContents.send('combat:event', { type: 'warn', text: msg });
+    if (fromTray && Notification.isSupported()) {
+      new Notification({
+        title: 'MythicLogs — Update Paused',
+        body: "A boss pull or upload is currently in progress. Finish the pull first so your live log isn't interrupted, then click Restart & Install.",
+      }).show();
+    }
+    return { ok: false, error: 'Finish the current pull and upload before installing the update.' };
+  }
+  // Wait briefly for any queued upload chain to settle (max 5s)
+  await Promise.race([liveUploadChain.catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+  isQuitting = true;
+  stopBnetPolling();
+  stopWatcher();
+  autoUpdater.quitAndInstall(false, true);
+  return { ok: true };
+}
+
 function createTray() {
   const iconPath = path.join(__dirname, '../public/app-icon.ico');
   if (!fs.existsSync(iconPath)) return;
@@ -694,10 +723,7 @@ function createTray() {
         ? {
             label: `Restart & Install v${updateState.version || 'Update'}`,
             click: () => {
-              isQuitting = true;
-              stopBnetPolling();
-              stopWatcher();
-              if (autoUpdater) autoUpdater.quitAndInstall(false, true);
+              void performSafeUpdateInstall({ fromTray: true });
             },
           }
         : {
@@ -1940,24 +1966,7 @@ ipcMain.handle('updater:check', async () => {
 });
 
 ipcMain.handle('updater:install', async () => {
-  if (!autoUpdater || !app.isPackaged) {
-    return { ok: false, error: 'Updater not active.' };
-  }
-  // R5-A: Check downloaded state BEFORE stopping anything
-  if (updateState.status !== 'downloaded') {
-    return { ok: false, error: 'No downloaded update is ready to install yet.' };
-  }
-  // R5-A: Never interrupt an active boss pull or in-flight upload
-  if (isEncounterInProgress || isUploadingLive) {
-    return { ok: false, error: 'Finish the current pull and upload before installing the update.' };
-  }
-  // Wait briefly for any queued upload chain to settle (max 5s)
-  await Promise.race([liveUploadChain.catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
-  isQuitting = true;
-  stopBnetPolling();
-  stopWatcher();
-  autoUpdater.quitAndInstall(false, true);
-  return { ok: true };
+  return performSafeUpdateInstall({ fromTray: false });
 });
 
 ipcMain.handle('app:open-external', (_event, url) => {
