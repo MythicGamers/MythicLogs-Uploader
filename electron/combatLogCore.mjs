@@ -1677,7 +1677,7 @@ export function createCombatLogParser(options = {}) {
     const replay = buildReplay(durationMs, nameOf);
     const resourcesData = buildResources(replay, durationMs, nameOf, activeList);
 
-    pulls.push({
+    const builtPull = {
       id: `pull-${pull.index}`,
       pullNumber: pull.index,
       encounterId: pull.encounterId,
@@ -1705,8 +1705,14 @@ export function createCombatLogParser(options = {}) {
       resourcesData,
       ...(replay ? { replay } : {}),
       parserVersion: 5,
-    });
-    if (options.onPull) options.onPull(pulls[pulls.length - 1]);
+    };
+    const shouldEmit = !options.shouldEmitPull || Boolean(options.shouldEmitPull(pull.index, pull.encounterId));
+    if (shouldEmit) {
+      if (options.retainPulls !== false) {
+        pulls.push(builtPull);
+      }
+      if (options.onPull) options.onPull(builtPull);
+    }
     cur = null;
   }
 

@@ -12,7 +12,12 @@ try {
   console.warn('electron-updater unavailable:', err?.message || err);
 }
 
-const SITE_BASE_URL = (process.env.MYTHICLOGS_API_URL || 'https://mythiclogs.com').replace(/\/+$/, '');
+// #20: Only allow MYTHICLOGS_API_URL override in unpackaged dev builds
+const SITE_BASE_URL = (
+  !app.isPackaged && process.env.MYTHICLOGS_API_URL
+    ? process.env.MYTHICLOGS_API_URL
+    : 'https://mythiclogs.com'
+).replace(/\/+$/, '');
 
 let mainWindow = null;
 let tray = null;
@@ -143,6 +148,10 @@ let liveRemainder = '';
 let liveDecoder = null;
 let liveGeneration = 0;
 let liveUploadChain = Promise.resolve();
+let livePollTimer = null;
+let retryQueueTimer = null;
+let retryBackoffMs = 5000;
+const retryQueueFilePath = path.join(app.getPath('userData'), 'live_retry_queue.json');
 
 // Ensure only a single instance of MythicLogs Desktop Client runs at once
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -247,17 +256,45 @@ function saveSettings(settings) {
     fs.mkdirSync(path.dirname(settingsFilePath), { recursive: true });
     const toDisk = { ...settings };
     delete toDisk.uploaderTokenEnc;
-    if (toDisk.uploaderToken && canEncryptTokens()) {
-      const enc = encryptTokenForDisk(toDisk.uploaderToken);
-      if (enc) {
-        toDisk.uploaderTokenEnc = enc;
-        toDisk.uploaderToken = '';
+    if (toDisk.uploaderToken) {
+      if (canEncryptTokens()) {
+        const enc = encryptTokenForDisk(toDisk.uploaderToken);
+        if (enc) {
+          toDisk.uploaderTokenEnc = enc;
+        }
       }
+      // #20: Never write plaintext uploaderToken to disk (keep in memory only if DPAPI unavailable)
+      toDisk.uploaderToken = '';
     }
     fs.writeFileSync(settingsFilePath, JSON.stringify(toDisk, null, 2), 'utf8');
   } catch (err) {
     console.error('Failed to save settings:', err);
   }
+}
+
+// #12: Strip decrypted uploaderToken before sending settings to renderer IPC
+function getSafeRendererSettings(settings = appSettings) {
+  const { uploaderToken, uploaderTokenEnc, ...rest } = settings || {};
+  return {
+    ...rest,
+    hasToken: Boolean(uploaderToken),
+  };
+}
+
+// #12 + #20: Restrict log file mutation/open operations to local WoWCombatLog*.txt inside Logs folder
+function isUncPath(p) {
+  return /^(\\\\|\/\/)/.test(String(p || '').trim());
+}
+
+function isAllowedCombatLogPath(candidatePath) {
+  if (!candidatePath || typeof candidatePath !== 'string') return false;
+  if (isUncPath(candidatePath)) return false;
+  const resolved = path.resolve(candidatePath);
+  const base = path.basename(resolved);
+  if (!/^wowcombatlog.*\.txt$/i.test(base)) return false;
+  const configuredDir = path.dirname(path.resolve(appSettings.logPath || defaultSettings.logPath));
+  const targetDir = path.dirname(resolved);
+  return targetDir.toLowerCase() === configuredDir.toLowerCase();
 }
 
 let appSettings = { ...defaultSettings };
@@ -332,10 +369,11 @@ async function verifyUploadWithServer(uploadMeta) {
   }
 
   if (!appSettings.uploaderToken) {
-    // Allow local personal-only report indexing when unauthenticated, never guild-attributed
+    // #7: Never report fake success when unauthenticated — require Battle.net sign-in to upload
     return {
-      success: true,
-      certifiedIdentity: 'Local Personal Log',
+      success: false,
+      localOnly: true,
+      error: 'Sign in with Battle.net to upload logs to MythicLogs.',
     };
   }
 
@@ -349,10 +387,10 @@ async function verifyUploadWithServer(uploadMeta) {
       body: JSON.stringify(uploadMeta),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.success) {
+    if (!res.ok || !data.success || !data.report?.id) {
       return {
         success: false,
-        error: data.error || `Server rejected guild upload (HTTP ${res.status}).`,
+        error: data.error || `Server rejected upload (HTTP ${res.status}).`,
       };
     }
     return {
@@ -361,12 +399,11 @@ async function verifyUploadWithServer(uploadMeta) {
       serverReport: data.report,
     };
   } catch (err) {
-    if (isPersonal) {
-      return { success: true, certifiedIdentity: `${appSettings.battleTag} (Offline Personal)` };
-    }
+    // #7: Never fake "Upload complete" when offline — report explicit network failure
     return {
       success: false,
-      error: `Could not reach MythicLogs certification server: ${err instanceof Error ? err.message : 'Network error'}`,
+      offline: true,
+      error: `Not uploaded — could not reach MythicLogs (${err instanceof Error ? err.message : 'Network error'}).`,
     };
   }
 }
@@ -550,13 +587,24 @@ function createWindow() {
     });
   }
 
-  // F12 DevTools shortcut for troubleshooting
-  mainWindow.webContents.on('before-input-event', (event, input) => {
-    if (input.key === 'F12' && input.type === 'keyDown') {
-      mainWindow.webContents.toggleDevTools();
+  // #12: Block popups and external navigations in the renderer window
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const allowedDev = !app.isPackaged && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(targetUrl);
+    if (!targetUrl.startsWith('file://') && !allowedDev) {
       event.preventDefault();
     }
   });
+
+  // #20: F12 DevTools shortcut enabled only in unpackaged dev builds
+  if (!app.isPackaged) {
+    mainWindow.webContents.on('before-input-event', (event, input) => {
+      if (input.key === 'F12' && input.type === 'keyDown') {
+        mainWindow.webContents.toggleDevTools();
+        event.preventDefault();
+      }
+    });
+  }
 
   mainWindow.on('close', (event) => {
     if (!isQuitting && appSettings.minimizeOnClose) {
@@ -709,6 +757,10 @@ function startWatcher(options = {}) {
           startWatcher({ filePath: candidatePath, sessionName: currentSessionName, autoUpload: autoUploadEnabled });
         }
       });
+      // #11: Prevent uncaught error if Logs folder is renamed or removed
+      dirWatcher.on('error', (err) => {
+        console.warn('Directory watcher error:', err?.message || err);
+      });
     }
 
     if (fs.existsSync(filePath)) {
@@ -720,6 +772,16 @@ function startWatcher(options = {}) {
           readNewLines(filePath);
         }
       });
+      activeWatcher.on('error', (err) => {
+        console.warn('File watcher error:', err?.message || err);
+      });
+      // #11: 2-second poll fallback so Windows buffered file writes never stall live tailing
+      if (livePollTimer) clearInterval(livePollTimer);
+      livePollTimer = setInterval(() => {
+        if (watcherFilePath && liveReady) {
+          readNewLines(watcherFilePath);
+        }
+      }, 2000);
       updateTrayMenuFn?.(true);
       mainWindow?.webContents.send('watcher:status', { watching: true, mode: 'file', filePath, fileSize: stats.size });
       return {
@@ -770,8 +832,11 @@ async function initLiveParser(filePath, primeBytes) {
   try {
     const core = await import(pathToFileURL(path.join(__dirname, 'combatLogCore.mjs')).href);
     if (generation !== liveGeneration) return;
+    // #11: Record in-progress pulls while priming, decide emission at ENCOUNTER_END, and drop finished pulls from RAM
     const parser = core.createCombatLogParser({
-      shouldIncludePull: () => !livePriming,
+      shouldIncludePull: () => true,
+      shouldEmitPull: () => !livePriming,
+      retainPulls: false,
       onPull: (pull) => {
         if (generation === liveGeneration) queueLivePull(pull, filePath);
       },
@@ -805,21 +870,78 @@ async function initLiveParser(filePath, primeBytes) {
   }
 }
 
+function loadRetryQueue() {
+  try {
+    if (fs.existsSync(retryQueueFilePath)) {
+      const parsed = JSON.parse(fs.readFileSync(retryQueueFilePath, 'utf8'));
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch {}
+  return [];
+}
+
+function saveRetryQueue(items) {
+  try {
+    fs.mkdirSync(path.dirname(retryQueueFilePath), { recursive: true });
+    fs.writeFileSync(retryQueueFilePath, JSON.stringify(items.slice(-25)), 'utf8');
+  } catch {}
+}
+
+function enqueueRetryPull(pull, filePath) {
+  const queue = loadRetryQueue();
+  queue.push({ pull, filePath, queuedAt: Date.now() });
+  saveRetryQueue(queue);
+  scheduleRetryFlush();
+}
+
+function scheduleRetryFlush() {
+  if (retryQueueTimer) return;
+  retryQueueTimer = setTimeout(() => {
+    retryQueueTimer = null;
+    void flushRetryQueue();
+  }, retryBackoffMs);
+}
+
+async function flushRetryQueue() {
+  if (!appSettings.uploaderToken) return;
+  const queue = loadRetryQueue();
+  if (queue.length === 0) {
+    retryBackoffMs = 5000;
+    return;
+  }
+  const remaining = [];
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i];
+    const ok = await uploadLivePull(item.pull, item.filePath, { fromRetryQueue: true });
+    if (!ok) {
+      remaining.push(...queue.slice(i));
+      break;
+    }
+  }
+  saveRetryQueue(remaining);
+  if (remaining.length > 0) {
+    retryBackoffMs = Math.min(60000, retryBackoffMs * 2);
+    scheduleRetryFlush();
+  } else {
+    retryBackoffMs = 5000;
+  }
+}
+
 function queueLivePull(pull, filePath) {
   liveUploadChain = liveUploadChain.then(() => uploadLivePull(pull, filePath)).catch((err) => {
     console.error('Live pull upload failed:', err);
   });
 }
 
-async function uploadLivePull(pull, filePath) {
+async function uploadLivePull(pull, filePath, opts = {}) {
   const outcome = pull.isKill ? 'Defeated (Kill)' : `Wipe at ${pull.wipePercentage ?? '?'}%`;
-  if (!autoUploadEnabled) return;
+  if (!autoUploadEnabled && !opts.fromRetryQueue) return true;
   if (!appSettings.uploaderToken) {
     mainWindow?.webContents.send('combat:event', {
       type: 'warn',
       text: `${pull.bossName} pull ${pull.pullNumber} was not sent: sign in with Battle.net to log live.`,
     });
-    return;
+    return false;
   }
 
   const certGuild = getActiveCertifiedGuild();
@@ -860,11 +982,14 @@ async function uploadLivePull(pull, filePath) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.success || !data.report?.id) {
+      if (res.status >= 500 && !opts.fromRetryQueue) {
+        enqueueRetryPull(pull, filePath);
+      }
       mainWindow?.webContents.send('combat:event', {
         type: 'warn',
-        text: `Live upload of ${pull.bossName} pull ${pull.pullNumber} failed: ${data.error || 'HTTP ' + res.status}`,
+        text: `Live upload of ${pull.bossName} pull ${pull.pullNumber} failed: ${data.error || 'HTTP ' + res.status}${res.status >= 500 ? ' (queued for retry)' : ''}`,
       });
-      return;
+      return false;
     }
 
     const reportId = data.report.id;
@@ -906,11 +1031,17 @@ async function uploadLivePull(pull, filePath) {
         body: `Pull #${pull.pullNumber} added to the live report (${targetGuild})`,
       }).show();
     }
+    return true;
   } catch (err) {
+    // #11: Network blip — persist pull to disk retry queue so raid data is never lost
+    if (!opts.fromRetryQueue) {
+      enqueueRetryPull(pull, filePath);
+    }
     mainWindow?.webContents.send('combat:event', {
       type: 'warn',
-      text: `Live upload of ${pull.bossName} pull ${pull.pullNumber} failed: ${err instanceof Error ? err.message : 'network error'}`,
+      text: `Live upload of ${pull.bossName} pull ${pull.pullNumber} failed (${err instanceof Error ? err.message : 'network error'}) — queued for retry.`,
     });
+    return false;
   }
 }
 
@@ -918,6 +1049,10 @@ function stopWatcher() {
   liveGeneration++;
   liveReady = false;
   liveParser = null;
+  if (livePollTimer) {
+    clearInterval(livePollTimer);
+    livePollTimer = null;
+  }
   if (activeWatcher) {
     try {
       activeWatcher.close();
@@ -1092,6 +1227,8 @@ async function inspectLogFile(filePath) {
             startTime: timePart.split(' ')[1]?.split('.')[0] || timePart || '00:00:00',
           };
         } else if (line.includes('ENCOUNTER_END')) {
+          // #6: Skip orphan ENCOUNTER_END lines with no matching ENCOUNTER_START so pull IDs match combatLogCore 1:1
+          if (!openEncounter) continue;
           const spaceIdx = line.indexOf('  ');
           const timePart = spaceIdx > 0 ? line.slice(0, spaceIdx).trim() : '';
           const payload = spaceIdx > 0 ? line.slice(spaceIdx + 2) : line;
@@ -1381,12 +1518,31 @@ ipcMain.handle('auth:logout', () => {
 // IPC Handlers: Settings, Watcher & Upload
 // ============================================================================
 ipcMain.handle('app:get-settings', () => {
-  return appSettings;
+  return getSafeRendererSettings(appSettings);
 });
 
+const ALLOWED_RENDERER_SETTING_KEYS = new Set([
+  'openAtLogin',
+  'openMinimized',
+  'minimizeOnClose',
+  'autoLogging',
+  'selectedGuildKey',
+  'selectedRaidMode',
+  'selectedVisibility',
+  'sessionName',
+  'logPath',
+]);
+
 ipcMain.handle('app:save-settings', (_event, newSettings) => {
-  // Prevent arbitrary uncertified guild spoofing via saveSettings
-  const safePatch = { ...newSettings };
+  // #12: Strict allow-list of UI preference keys (renderer cannot overwrite uploaderToken or certifiedGuilds)
+  const safePatch = {};
+  if (newSettings && typeof newSettings === 'object') {
+    for (const key of Object.keys(newSettings)) {
+      if (ALLOWED_RENDERER_SETTING_KEYS.has(key)) {
+        safePatch[key] = newSettings[key];
+      }
+    }
+  }
   if (safePatch.selectedGuildKey !== undefined) {
     if (safePatch.selectedGuildKey === 'personal' || !appSettings.uploaderToken) {
       safePatch.selectedGuildKey = 'personal';
@@ -1408,12 +1564,12 @@ ipcMain.handle('app:save-settings', (_event, newSettings) => {
   }
 
   appSettings = { ...appSettings, ...safePatch };
-  if (newSettings.autoLogging !== undefined) {
-    autoUploadEnabled = Boolean(newSettings.autoLogging);
+  if (safePatch.autoLogging !== undefined) {
+    autoUploadEnabled = Boolean(safePatch.autoLogging);
   }
   saveSettings(appSettings);
   updateWindowsStartupRegistry(appSettings.openAtLogin, appSettings.openMinimized);
-  return appSettings;
+  return getSafeRendererSettings(appSettings);
 });
 
 ipcMain.handle('app:set-startup-settings', (_event, { openAtLogin, openMinimized }) => {
@@ -1528,6 +1684,11 @@ ipcMain.handle('app:upload-log-file', async (_event, payload) => {
       uploadedBy: appSettings.battleTag || 'Raider',
     });
 
+    // #7: Abort if parser produced no pulls instead of uploading an empty report
+    if (!parsedReport || !Array.isArray(parsedReport.pulls) || parsedReport.pulls.length === 0) {
+      return { success: false, error: 'No valid boss pulls were parsed from the selected encounters.' };
+    }
+
     mainWindow?.webContents.send('upload:progress', { percent: 75, stage: 'Verifying Battle.net guild certification & publishing...' });
 
     const verifyRes = await verifyUploadWithServer({
@@ -1538,30 +1699,31 @@ ipcMain.handle('app:upload-log-file', async (_event, payload) => {
       region: targetRegion,
       raidMode,
       visibility,
-      pullsCount: parsedReport?.pulls?.length || selectedCount,
+      pullsCount: parsedReport.pulls.length,
       killsCount: killsInSelection,
       parsedReport,
     });
 
-    if (!verifyRes.success) {
-      return { success: false, error: verifyRes.error };
+    if (!verifyRes.success || !verifyRes.serverReport?.id) {
+      return { success: false, error: verifyRes.error || 'Upload did not complete on the server.' };
     }
 
     mainWindow?.webContents.send('upload:progress', { percent: 95, stage: 'Finalizing report...' });
     await new Promise((r) => setTimeout(r, 150));
 
+    const confirmedId = verifyRes.serverReport.id;
     const record = {
-      id: reportId,
+      id: confirmedId,
       title,
       fileName: path.basename(targetPath),
       guild: targetGuildName,
       certifiedIdentity: verifyRes.certifiedIdentity || '',
       raidMode,
       visibility,
-      pullsCount: parsedReport?.pulls?.length || selectedCount,
+      pullsCount: parsedReport.pulls.length,
       killsCount: killsInSelection,
       sizeBytes: inspected.sizeBytes,
-      reportUrl: `${SITE_BASE_URL}/?report=${encodeURIComponent(reportId)}`,
+      reportUrl: `${SITE_BASE_URL}/report/${encodeURIComponent(confirmedId)}`,
       uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
 
@@ -1593,11 +1755,18 @@ ipcMain.handle('watcher:update-session-name', (_event, sessionName) => {
 });
 
 ipcMain.handle('app:split-log-file', (_event, filePath) => {
-  return splitLogFile(filePath || appSettings.logPath);
+  const target = filePath || appSettings.logPath;
+  if (!isAllowedCombatLogPath(target)) {
+    return { success: false, error: 'Split is only allowed on WoWCombatLog*.txt files inside your configured Logs folder.' };
+  }
+  return splitLogFile(target);
 });
 
 ipcMain.handle('app:purge-log-file', (_event, filePath) => {
   const target = filePath || appSettings.logPath;
+  if (!isAllowedCombatLogPath(target)) {
+    return { success: false, error: 'Purge is only allowed on WoWCombatLog*.txt files inside your configured Logs folder.' };
+  }
   if (target && fs.existsSync(target)) {
     try {
       fs.writeFileSync(target, '');
@@ -1613,6 +1782,10 @@ ipcMain.handle('app:purge-log-file', (_event, filePath) => {
 ipcMain.handle('app:open-folder', (_event, targetPath) => {
   const resolved = targetPath || appSettings.logPath;
   if (!resolved) return { success: false, error: 'No path configured.' };
+  // #20: Reject UNC network paths (\\server\share)
+  if (isUncPath(resolved)) {
+    return { success: false, error: 'Network (UNC) paths are not allowed.' };
+  }
   const dir = resolved.toLowerCase().endsWith('.txt') || resolved.toLowerCase().endsWith('.log')
     ? path.dirname(resolved)
     : resolved;
@@ -1647,7 +1820,8 @@ ipcMain.handle('updater:install', () => {
 });
 
 ipcMain.handle('app:open-external', (_event, url) => {
-  if (url && (url.startsWith('https://') || url.startsWith('http://'))) {
+  // #20: Allow https:// external URLs only
+  if (typeof url === 'string' && url.startsWith('https://')) {
     shell.openExternal(url);
     return true;
   }
@@ -1690,6 +1864,9 @@ if (gotSingleInstanceLock) {
     createWindow();
     updateWindowsStartupRegistry(appSettings.openAtLogin, appSettings.openMinimized);
     initAutoUpdater();
+    if (appSettings.uploaderToken) {
+      setTimeout(() => void flushRetryQueue(), 6000);
+    }
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
