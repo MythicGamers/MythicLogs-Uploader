@@ -231,9 +231,11 @@ export function createCombatLogParser(options = {}) {
       lastHp: 100,
       lastFullHpAt: 0,
       casts: [],
+      castEvents: [], // #11: Recorded SPELL_CAST_SUCCESS timestamps { t, id, name, target }
+      dtBySec: new Map(), // #11: Recorded damage taken per integer second (sec -> amount)
       power: null, // { type, samples: [], gen, spent, wasted, sum, n, peak, max }
-      interrupts: { ok: 0, casts: 0, spells: new Map() },
-      dispels: { count: 0, purges: 0, reaction: 0, reactionN: 0, spells: new Map() },
+      interrupts: { ok: 0, casts: 0, spells: new Map(), events: [] },
+      dispels: { count: 0, purges: 0, reaction: 0, reactionN: 0, spells: new Map(), events: [] },
     };
   }
 
@@ -456,6 +458,7 @@ export function createCombatLogParser(options = {}) {
       casts: [],
       bloodlust: [],
       debuffDamage: new Map(),
+      debuffEvents: new Map(), // #11: spellId -> Map<sec, { a: applies, d: damage }>
       dispellable: new Set(),
       aggroEvents: new Map(), // enemyName -> Array<{ t, guid }>
       taunts: [], // Array<{ t, guid, enemyName, spellName }>
@@ -558,6 +561,8 @@ export function createCombatLogParser(options = {}) {
         if (p) {
           const share = amount + absorbedField;
           p.damageTaken += share;
+          const dtSec = Math.max(0, Math.floor(t / 1000));
+          p.dtBySec.set(dtSec, (p.dtBySec.get(dtSec) || 0) + share);
           bump(p.taken, spellId, spellName, share, false);
         }
         return;
@@ -594,6 +599,8 @@ export function createCombatLogParser(options = {}) {
       const p = getPlayer(dstGuid);
       if (p) {
         p.damageTaken += amount;
+        const dtSec = Math.max(0, Math.floor(t / 1000));
+        if (amount > 0) p.dtBySec.set(dtSec, (p.dtBySec.get(dtSec) || 0) + amount);
         p.hitsTaken += 1;
         p.blockedTaken += blocked;
         const landed = amount + absorbedField;
@@ -624,9 +631,32 @@ export function createCombatLogParser(options = {}) {
           a.targets.set(dstGuid, (a.targets.get(dstGuid) || 0) + dealt);
           cur.debuffDamage.set(spellId + '|' + dstGuid, (cur.debuffDamage.get(spellId + '|' + dstGuid) || 0) + dealt);
           cur.debuffDamage.set(spellName + '|' + dstGuid, (cur.debuffDamage.get(spellName + '|' + dstGuid) || 0) + dealt);
+          if (spellId && dealt > 0) {
+            const dSec = Math.max(0, Math.floor(t / 1000));
+            let secMap = cur.debuffEvents.get(spellId);
+            if (!secMap) {
+              secMap = new Map();
+              cur.debuffEvents.set(spellId, secMap);
+            }
+            const bucket = secMap.get(dSec) || { a: 0, d: 0 };
+            bucket.d += dealt;
+            secMap.set(dSec, bucket);
+          }
         } else if (!owner) {
           // Environmental / unattributed sources still feed the debuff damage tally.
-          cur.debuffDamage.set(spellId + '|' + dstGuid, (cur.debuffDamage.get(spellId + '|' + dstGuid) || 0) + amount + absorbedField);
+          const envDealt = amount + absorbedField;
+          cur.debuffDamage.set(spellId + '|' + dstGuid, (cur.debuffDamage.get(spellId + '|' + dstGuid) || 0) + envDealt);
+          if (spellId && envDealt > 0) {
+            const dSec = Math.max(0, Math.floor(t / 1000));
+            let secMap = cur.debuffEvents.get(spellId);
+            if (!secMap) {
+              secMap = new Map();
+              cur.debuffEvents.set(spellId, secMap);
+            }
+            const bucket = secMap.get(dSec) || { a: 0, d: 0 };
+            bucket.d += envDealt;
+            secMap.set(dSec, bucket);
+          }
         }
       }
     }
@@ -751,6 +781,8 @@ export function createCombatLogParser(options = {}) {
         if (REDISTRIBUTION_DAMAGE.has(attackId)) return;
         p.damageTaken += amount;
         p.absorbedTaken += amount;
+        const dtSec = Math.max(0, Math.floor(t / 1000));
+        if (amount > 0) p.dtBySec.set(dtSec, (p.dtBySec.get(dtSec) || 0) + amount);
         bump(p.taken, attackId, attackName, amount, false);
       }
     }
@@ -771,6 +803,17 @@ export function createCombatLogParser(options = {}) {
       a.name = name;
       a.isDebuff = isDebuff;
       a.lastApplied = t;
+      if (isDebuff) {
+        const dSec = Math.max(0, Math.floor(t / 1000));
+        let secMap = cur.debuffEvents.get(spellId);
+        if (!secMap) {
+          secMap = new Map();
+          cur.debuffEvents.set(spellId, secMap);
+        }
+        const bucket = secMap.get(dSec) || { a: 0, d: 0 };
+        bucket.a += 1;
+        secMap.set(dSec, bucket);
+      }
       if (BLOODLUST_IDS.has(spellId) && (cur.bloodlust.length === 0 || t - cur.bloodlust[cur.bloodlust.length - 1] > 30000)) {
         cur.bloodlust.push(t);
       }
@@ -996,7 +1039,21 @@ export function createCombatLogParser(options = {}) {
         if (isPlayerGuid(src)) {
           const p = cur.players.get(src);
           if (p) {
-            if (INTERRUPT_SPELLS.has(spellId)) p.interrupts.casts += 1;
+            if (INTERRUPT_SPELLS.has(spellId)) {
+              p.interrupts.casts += 1;
+              if (p.interrupts.events.length < 200) {
+                p.interrupts.events.push({ t: Number((t / 1000).toFixed(2)), kind: 'cast' });
+              }
+            }
+            if (p.castEvents.length < 600 && name) {
+              const targetRaw = unquote(f[6]);
+              p.castEvents.push({
+                t: Number((t / 1000).toFixed(2)),
+                id: spellId,
+                name,
+                ...(targetRaw && targetRaw !== 'nil' ? { target: targetRaw } : {}),
+              });
+            }
             if (TAUNT_SPELLS.has(spellId)) {
               cur.playerTauntCounts.set(src, (cur.playerTauntCounts.get(src) || 0) + 1);
               cur.taunts.push({
@@ -1042,8 +1099,18 @@ export function createCombatLogParser(options = {}) {
         const p = owner ? cur.players.get(owner) : null;
         if (p) {
           p.interrupts.ok += 1;
-          const key = unquote(f[13]) + '|' + unquote(f[6]);
+          const intSpell = unquote(f[13]);
+          const intEnemy = unquote(f[6]);
+          const key = intSpell + '|' + intEnemy;
           p.interrupts.spells.set(key, (p.interrupts.spells.get(key) || 0) + 1);
+          if (p.interrupts.events.length < 200) {
+            p.interrupts.events.push({
+              t: Number((t / 1000).toFixed(2)),
+              kind: 'ok',
+              spell: intSpell,
+              enemy: intEnemy,
+            });
+          }
         }
         break;
       }
@@ -1068,6 +1135,13 @@ export function createCombatLogParser(options = {}) {
             p.dispels.purges += 1;
           }
           p.dispels.spells.set(removedName, (p.dispels.spells.get(removedName) || 0) + 1);
+          if (p.dispels.events.length < 200) {
+            p.dispels.events.push({
+              t: Number((t / 1000).toFixed(2)),
+              kind: friendlyTarget ? 'dispel' : 'purge',
+              spell: removedName,
+            });
+          }
         }
         break;
       }
@@ -1381,6 +1455,10 @@ export function createCombatLogParser(options = {}) {
             mitigatedPercent: p.damageTaken + mitigatedAmount > 0 ? Math.round((mitigatedAmount / (p.damageTaken + mitigatedAmount)) * 1000) / 10 : 0,
             ...(am ? { activeMitigationName: am.name, activeMitigationUptime: Math.min(100, Math.round((amUptimeMs / durationMs) * 1000) / 10) } : {}),
           },
+          damageTakenTimeline: Array.from(p.dtBySec.entries())
+            .sort((a, b) => a[0] - b[0])
+            .map(([sec, amt]) => [sec, Math.round(amt)]),
+          castEvents: p.castEvents,
         };
       })
       .sort((a, b) => b.damage - a.damage);
@@ -1500,6 +1578,9 @@ export function createCombatLogParser(options = {}) {
           targetCount: g.players.length,
           fromPlayer,
           affectedPlayers: affected.sort((a, b) => b.damageTaken - a.damageTaken || b.uptimePercent - a.uptimePercent),
+          events: Array.from((cur.debuffEvents.get(g.id) || new Map()).entries())
+            .sort((a, b) => a[0] - b[0])
+            .map(([sec, b]) => ({ t: sec, a: b.a, d: Math.round(b.d) })),
         };
       })
       .sort((a, b) => Number(a.fromPlayer) - Number(b.fromPlayer) || b.totalDamageCaused - a.totalDamageCaused || b.applicationsCount - a.applicationsCount)
@@ -1523,6 +1604,7 @@ export function createCombatLogParser(options = {}) {
           spellsInterrupted: Array.from(p.interrupts.spells.entries())
             .map(([key, count]) => ({ spellName: key.split('|')[0], enemyName: key.split('|')[1], count }))
             .sort((a, b) => b.count - a.count),
+          events: p.interrupts.events,
         };
       })
       .sort((a, b) => b.interruptsSuccessful - a.interruptsSuccessful);
@@ -1539,6 +1621,7 @@ export function createCombatLogParser(options = {}) {
         dispelledAbilities: Array.from(p.dispels.spells.entries())
           .map(([debuffName, count]) => ({ debuffName, count, icon: '' }))
           .sort((a, b) => b.count - a.count),
+        events: p.dispels.events,
       }))
       .sort((a, b) => b.dispelsCount + b.offensivePurges - (a.dispelsCount + a.offensivePurges));
 
