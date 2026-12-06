@@ -31,6 +31,7 @@ export function createRetryQueue({
   const replayDir = filePath ? `${filePath}.replays` : '';
   let items = loadFromDisk(filePath);
   let isFlushing = false;
+  let inFlightNonce = '';
   let isPausedForAuth = false;
   let backoffMs = initialBackoffMs;
   let timer = null;
@@ -48,17 +49,18 @@ export function createRetryQueue({
     return [];
   }
 
-  function sidecarFileForKey(key) {
+  function sidecarFileForKey(key, nonce = '') {
     if (!replayDir) return '';
     const hash = crypto.createHash('sha1').update(String(key)).digest('hex');
-    return path.join(replayDir, `${hash}.json`);
+    const safeNonce = String(nonce || '').replace(/[^a-z0-9_-]/gi, '').slice(0, 24);
+    return path.join(replayDir, safeNonce ? `${hash}-${safeNonce}.json` : `${hash}.json`);
   }
 
-  function writeReplaySidecar(key, replay) {
+  function writeReplaySidecar(key, nonce, replay) {
     if (!replayDir || !replay) return '';
     try {
       fs.mkdirSync(replayDir, { recursive: true });
-      const target = sidecarFileForKey(key);
+      const target = sidecarFileForKey(key, nonce);
       const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(replay), 'utf8');
       fs.renameSync(tmp, target);
@@ -93,9 +95,10 @@ export function createRetryQueue({
 
   function dehydrateForQueue(rawItem) {
     const key = getRetryItemKey(rawItem);
-    const base = { ...rawItem, queuedAt: rawItem.queuedAt || Date.now() };
+    const nonce = crypto.randomBytes(8).toString('hex');
+    const base = { ...rawItem, queuedAt: rawItem.queuedAt || Date.now(), _nonce: nonce };
     if (filePath && base.pull?.replay) {
-      const sidecar = writeReplaySidecar(key, base.pull.replay);
+      const sidecar = writeReplaySidecar(key, nonce, base.pull.replay);
       if (sidecar) {
         const { replay: _moved, ...restPull } = base.pull;
         return { ...base, pull: restPull, _replaySidecar: sidecar };
@@ -106,7 +109,7 @@ export function createRetryQueue({
 
   function hydrateForUpload(storedItem) {
     if (!storedItem) return storedItem;
-    const { _replaySidecar, ...cleanItem } = storedItem;
+    const { _replaySidecar, _nonce, ...cleanItem } = storedItem;
     if (_replaySidecar && !cleanItem.pull?.replay) {
       const replay = readReplaySidecar(_replaySidecar);
       if (replay) {
@@ -143,7 +146,12 @@ export function createRetryQueue({
     const key = getRetryItemKey(item);
     const idx = items.findIndex((x) => getRetryItemKey(x) === key);
     if (idx >= 0) {
+      const prev = items[idx];
       items[idx] = item;
+      // Delete replaced sidecar only if it isn't currently being uploaded (flush cleans up its own sidecar)
+      if (prev?._replaySidecar && prev._nonce !== inFlightNonce) {
+        deleteReplaySidecar(prev);
+      }
     } else {
       items.push(item);
       if (items.length > maxItems) {
@@ -170,17 +178,23 @@ export function createRetryQueue({
       while (items.length > 0 && !isPausedForAuth) {
         const currentStored = items[0];
         const key = getRetryItemKey(currentStored);
+        const sentNonce = currentStored._nonce || '';
+        inFlightNonce = sentNonce;
         const current = hydrateForUpload(currentStored);
         let result;
         try {
           result = await uploadFn(current);
         } catch (err) {
           result = { ok: false, status: 0, error: err instanceof Error ? err.message : 'Network error' };
+        } finally {
+          inFlightNonce = '';
         }
 
+        const isSameInstance = (x) => getRetryItemKey(x) === key && (x._nonce || '') === sentNonce;
+
         if (result && result.ok) {
-          // Remove by composite key only — preserves any new items enqueued while awaiting uploadFn
-          items = items.filter((x) => getRetryItemKey(x) !== key);
+          // #11: Remove ONLY if the exact same nonce instance is still queued — never delete a newer re-queued pull or its sidecar
+          items = items.filter((x) => !isSameInstance(x));
           deleteReplaySidecar(currentStored);
           persist();
           backoffMs = initialBackoffMs;
@@ -195,7 +209,7 @@ export function createRetryQueue({
         }
 
         if (status === 400 || status === 403 || status === 413) {
-          items = items.filter((x) => getRetryItemKey(x) !== key);
+          items = items.filter((x) => !isSameInstance(x));
           deleteReplaySidecar(currentStored);
           persist();
           onDrop(current, result?.error || `HTTP ${status}`);

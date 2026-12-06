@@ -1,6 +1,6 @@
 {
   "name": "mythiclogs-uploader",
-  "version": "2.5.6",
+  "version": "2.5.7",
   "description": "MythicLogs Desktop Client & Real-time WoW Combat Log Uploader",
   "license": "MIT",
   "homepage": "https://mythiclogs.com",
@@ -17,6 +17,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build --base=./",
+    "test": "node --test tests/retryQueue.test.mjs tests/pathGuard.test.mjs",
+    "check": "npm run test && npm run build",
     "electron": "electron electron/main.cjs",
     "dist": "npm run build && electron-builder --win nsis --publish never"
   },
