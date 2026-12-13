@@ -328,7 +328,7 @@ export const DesktopAppView: React.FC = () => {
       id: 'init-1',
       time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
       type: 'info',
-      text: 'MythicLogs Desktop Client v2.5.7 ready.',
+      text: 'MythicLogs Desktop Client ready — supports Midnight Raids & Mythic+ Season 2.',
     },
   ]);
 
@@ -338,10 +338,12 @@ export const DesktopAppView: React.FC = () => {
   );
 
   const availableRaidModes = useMemo(() => {
-    if (activeCertifiedGuild?.raidModes && activeCertifiedGuild.raidModes.length > 0) {
-      return activeCertifiedGuild.raidModes;
-    }
-    return DEFAULT_RAID_MODES;
+    const base =
+      activeCertifiedGuild?.raidModes && activeCertifiedGuild.raidModes.length > 0
+        ? activeCertifiedGuild.raidModes
+        : DEFAULT_RAID_MODES;
+    const mplusLabel = 'Mythic+ Keystones (Season 2)';
+    return base.includes(mplusLabel) ? base : [...base, mplusLabel];
   }, [activeCertifiedGuild]);
 
   const blockedGuilds = useMemo(
@@ -982,20 +984,38 @@ export const DesktopAppView: React.FC = () => {
             </nav>
           </div>
 
-          {/* Bottom Battle.net-Style Action Dock */}
-          <div className="space-y-2.5 pt-4 border-t border-white/[0.06]">
+          {/* Bottom Session Dock */}
+          <div className="space-y-3 pt-4 border-t border-white/[0.06]">
             <div>
-              <label className="text-[10px] font-bold uppercase tracking-wider text-[#8b93a7] block mb-1.5">
-                Raid Mode &amp; Visibility
+              <label className="text-[10px] font-bold uppercase tracking-wider text-[#7e879b] block mb-1.5">
+                Session Mode &amp; Visibility
               </label>
               <div className="space-y-1.5">
                 <select
                   value={raidMode}
                   onChange={(e) => {
-                    setRaidMode(e.target.value);
-                    getElectron()?.saveSettings?.({ selectedRaidMode: e.target.value });
+                    const nextMode = e.target.value;
+                    setRaidMode(nextMode);
+                    getElectron()?.saveSettings?.({ selectedRaidMode: nextMode });
+                    if (
+                      nextMode.toLowerCase().includes('mythic+') &&
+                      sessionName === 'The Venomous Abyss — Mythic Progression'
+                    ) {
+                      const nextTitle = 'Midnight Season 2 — Mythic+ Keystones';
+                      setSessionName(nextTitle);
+                      setTempSessionName(nextTitle);
+                      getElectron()?.saveSettings?.({ sessionName: nextTitle });
+                    } else if (
+                      !nextMode.toLowerCase().includes('mythic+') &&
+                      sessionName === 'Midnight Season 2 — Mythic+ Keystones'
+                    ) {
+                      const nextTitle = 'The Venomous Abyss — Mythic Progression';
+                      setSessionName(nextTitle);
+                      setTempSessionName(nextTitle);
+                      getElectron()?.saveSettings?.({ sessionName: nextTitle });
+                    }
                   }}
-                  className="w-full h-8 rounded-md bg-[#1b1f2b] hover:bg-[#202534] border border-white/[0.1] px-2.5 text-xs font-semibold text-white focus:outline-none focus:border-[#3898ff] cursor-pointer"
+                  className="w-full h-9 rounded-lg bg-[#191d28] hover:bg-[#202534] border border-white/[0.08] px-2.5 text-xs font-semibold text-white focus:outline-none focus:border-[#3898ff] cursor-pointer transition-colors"
                 >
                   {availableRaidModes.map((m) => (
                     <option key={m} value={m}>
@@ -1011,7 +1031,7 @@ export const DesktopAppView: React.FC = () => {
                     setVisibility(val);
                     getElectron()?.saveSettings?.({ selectedVisibility: val });
                   }}
-                  className="w-full h-8 rounded-md bg-[#1b1f2b] hover:bg-[#202534] border border-white/[0.1] px-2.5 text-xs font-semibold text-white focus:outline-none focus:border-[#3898ff] cursor-pointer"
+                  className="w-full h-9 rounded-lg bg-[#191d28] hover:bg-[#202534] border border-white/[0.08] px-2.5 text-xs font-semibold text-white focus:outline-none focus:border-[#3898ff] cursor-pointer transition-colors"
                 >
                   <option value="public">Public (Ranked)</option>
                   <option value="unlisted">Unlisted (Link Only)</option>
@@ -1020,13 +1040,13 @@ export const DesktopAppView: React.FC = () => {
               </div>
             </div>
 
-            {/* Iconic Split Primary CTA + Gear Button */}
-            <div className="flex items-stretch gap-1 pt-1">
+            {/* Primary CTA */}
+            <div className="flex items-stretch gap-1 pt-0.5">
               {activeTab === 'upload' && manualFile ? (
                 <button
                   onClick={handleExecuteManualUpload}
                   disabled={isUploadingManual}
-                  className="flex-1 h-11 rounded-l-md bg-[#0074e0] hover:bg-[#148eff] active:bg-[#0062bd] disabled:opacity-50 text-white font-extrabold text-sm tracking-wide shadow-lg shadow-[#0074e0]/25 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  className="flex-1 h-11 rounded-l-lg bg-[#0074e0] hover:bg-[#148eff] active:bg-[#0062bd] disabled:opacity-50 text-white font-extrabold text-xs tracking-wide shadow-lg shadow-[#0074e0]/25 transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {isUploadingManual ? (
                     <>
@@ -1043,21 +1063,21 @@ export const DesktopAppView: React.FC = () => {
               ) : (
                 <button
                   onClick={handleToggleWatcher}
-                  className={`flex-1 h-11 rounded-l-md font-extrabold text-sm tracking-wide shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                  className={`flex-1 h-11 rounded-l-lg font-extrabold text-xs tracking-wide shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer ${
                     isWatching
-                      ? 'bg-[#1c2536] hover:bg-[#243047] border border-[#3898ff]/40 text-[#68b5ff] shadow-black/20'
+                      ? 'bg-emerald-500/15 hover:bg-rose-500/20 border border-emerald-500/35 hover:border-rose-500/40 text-emerald-300 hover:text-rose-200 shadow-black/20'
                       : 'bg-[#0074e0] hover:bg-[#148eff] active:bg-[#0062bd] text-white shadow-[#0074e0]/25'
                   }`}
                 >
                   {isWatching ? (
                     <>
                       <Pause className="h-4 w-4" />
-                      <span>Pause Stream</span>
+                      <span>Stop Live Logging</span>
                     </>
                   ) : (
                     <>
                       <Play className="h-4 w-4 fill-current" />
-                      <span>Start Stream</span>
+                      <span>Start Live Logging</span>
                     </>
                   )}
                 </button>
@@ -1065,7 +1085,7 @@ export const DesktopAppView: React.FC = () => {
 
               <button
                 onClick={() => setActiveTab('settings')}
-                className="w-11 h-11 rounded-r-md bg-[#0074e0]/85 hover:bg-[#148eff] text-white flex items-center justify-center transition-colors cursor-pointer"
+                className="w-10 h-11 rounded-r-lg bg-[#1d2333] hover:bg-[#262e42] border border-white/[0.08] text-zinc-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
                 title="Startup & System Tray Settings"
               >
                 <Settings className="h-4 w-4" />
@@ -1073,7 +1093,7 @@ export const DesktopAppView: React.FC = () => {
             </div>
 
             <div className="text-[10px] text-[#6c7489] pt-0.5 flex items-center justify-between gap-2">
-              <span>Version: {updateState.currentVersion || '2.5.7'}.x64</span>
+              <span>v{updateState.currentVersion || '2.5.9'}</span>
               <button
                 onClick={updateState.status === 'downloaded' ? handleInstallUpdate : handleCheckForUpdates}
                 disabled={updateState.status === 'checking' || updateState.status === 'downloading'}
@@ -1166,44 +1186,49 @@ export const DesktopAppView: React.FC = () => {
           {/* ================= TAB 1: LIVE AUTO-LOGGER ================= */}
           {activeTab === 'live' && (
             <>
-              {/* Self-Explanatory Live Report & Watcher Card */}
-              <div className="rounded-xl bg-[#1b1f2b] border border-white/[0.07] p-4 space-y-3.5 shrink-0">
-                {/* Row 1: Watcher Status + Log Maintenance Buttons */}
-                <div className="flex items-center justify-between gap-3">
-                  <span
-                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-bold border ${
-                      isWatching
-                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                        : 'bg-white/[0.04] border-white/[0.08] text-zinc-400'
-                    }`}
-                  >
+              {/* Clean Hero Live Session Card */}
+              <div className="rounded-2xl bg-gradient-to-br from-[#1b2030] via-[#171b27] to-[#141722] border border-white/[0.08] p-5 space-y-4 shrink-0 shadow-lg">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
                     <span
-                      className={`h-2 w-2 rounded-full shrink-0 ${
-                        isWatching ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-500'
+                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold border ${
+                        isWatching
+                          ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                          : 'bg-white/[0.04] border-white/[0.09] text-zinc-300'
                       }`}
-                    />
-                    <span>
-                      {isWatching
-                        ? watchMode === 'directory-wait'
-                          ? 'Waiting for /combatlog in WoW'
-                          : `Live Tailing Log • ${formatBytes(activeLogSize)}`
-                        : 'Auto-Logger Paused'}
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          isWatching ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-500'
+                        }`}
+                      />
+                      <span>
+                        {isWatching
+                          ? watchMode === 'directory-wait'
+                            ? 'Waiting for /combatlog in WoW'
+                            : `Live Streaming • ${formatBytes(activeLogSize)}`
+                          : 'Standby — Ready to Stream'}
+                      </span>
                     </span>
-                  </span>
 
-                  {/* Log Maintenance Actions */}
+                    <span className="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-white/[0.04] border border-white/[0.07] text-[#9aa2b5]">
+                      {raidMode.toLowerCase().includes('mythic+') ? 'Mythic+ Season 2' : 'Midnight Raids'}
+                    </span>
+                  </div>
+
+                  {/* Subtle Log Maintenance Actions */}
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       onClick={handleOpenFolder}
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#232837] hover:bg-[#2b3142] border border-white/[0.07] text-[11px] font-semibold text-zinc-200 transition-colors cursor-pointer"
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[11px] font-semibold text-zinc-300 hover:text-white transition-colors cursor-pointer"
                       title="Open World of Warcraft _retail_\Logs folder"
                     >
                       <FolderOpen className="h-3.5 w-3.5 text-[#8b93a7]" />
-                      <span>Open Folder</span>
+                      <span>Folder</span>
                     </button>
                     <button
                       onClick={handleSplitLog}
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#232837] hover:bg-[#2b3142] border border-white/[0.07] text-[11px] font-semibold text-zinc-200 transition-colors cursor-pointer"
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[11px] font-semibold text-zinc-300 hover:text-white transition-colors cursor-pointer"
                       title="Archive current WoWCombatLog.txt and start a fresh empty file"
                     >
                       <Scissors className="h-3.5 w-3.5 text-amber-400" />
@@ -1211,7 +1236,7 @@ export const DesktopAppView: React.FC = () => {
                     </button>
                     <button
                       onClick={handlePurgeLog}
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#232837] hover:bg-rose-950/60 border border-white/[0.07] hover:border-rose-500/40 text-[11px] font-semibold text-zinc-300 hover:text-rose-200 transition-colors cursor-pointer"
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-rose-950/60 border border-white/[0.07] hover:border-rose-500/40 text-[11px] font-semibold text-zinc-300 hover:text-rose-200 transition-colors cursor-pointer"
                       title="Empty WoWCombatLog.txt to 0 bytes"
                     >
                       <Trash2 className="h-3.5 w-3.5 text-rose-400" />
@@ -1220,14 +1245,14 @@ export const DesktopAppView: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Row 2: Full-Width Self-Explanatory Live Report Title */}
-                <div className="pt-3 border-t border-white/[0.06] space-y-1.5">
+                {/* Live Session Report Title */}
+                <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <label className="text-[11px] font-bold text-zinc-200">
-                      Live Raid Report Title
+                      Live Session Title
                     </label>
                     <span className="text-[11px] text-[#7e879b]">
-                      Every boss pull tonight is published under this report name
+                      Raids &amp; Mythic+ keys are published under this name
                     </span>
                   </div>
 
@@ -1252,75 +1277,71 @@ export const DesktopAppView: React.FC = () => {
                             e.currentTarget.blur();
                           }
                         }}
-                        placeholder="e.g. Wednesday Mythic Progression — The Venomous Abyss"
-                        className="w-full h-9 rounded-lg bg-[#12151e] border border-white/[0.1] hover:border-white/[0.16] focus:border-[#3898ff] pl-3 pr-8 text-xs font-bold text-white focus:outline-none transition-colors select-text"
+                        placeholder="e.g. Midnight Season 2 — Mythic+ Keystones or Raid Night"
+                        className="w-full h-10 rounded-xl bg-[#0f121a] border border-white/[0.09] hover:border-white/[0.16] focus:border-[#3898ff] pl-3.5 pr-9 text-xs font-bold text-white focus:outline-none transition-colors select-text"
                       />
-                      <FileEdit className="h-3.5 w-3.5 text-[#6c7489] pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
+                      <FileEdit className="h-3.5 w-3.5 text-[#6c7489] pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" />
                     </div>
 
                     {(isEditingSession || tempSessionName.trim() !== sessionName) && (
                       <button
                         onClick={handleSaveSessionName}
-                        className="px-3.5 h-9 rounded-lg bg-[#0074e0] hover:bg-[#148eff] text-white text-xs font-bold transition-colors cursor-pointer shrink-0"
+                        className="px-4 h-10 rounded-xl bg-[#0074e0] hover:bg-[#148eff] text-white text-xs font-bold transition-colors cursor-pointer shrink-0"
                       >
-                        Save Title
+                        Save
                       </button>
                     )}
                   </div>
                 </div>
-              </div>
 
-              {/* 4-Card Telemetry Strip */}
-              <div className="grid grid-cols-4 gap-3 shrink-0">
-                <div className="rounded-xl bg-[#1b1f2b] border border-white/[0.07] px-3.5 py-3">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#8b93a7] block">
-                    Session Pulls
-                  </span>
-                  <span className="text-xl font-extrabold text-white mt-0.5 block">{pullsCount}</span>
-                </div>
-                <div className="rounded-xl bg-[#1b1f2b] border border-white/[0.07] px-3.5 py-3">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#8b93a7] block">
-                    Boss Kills
-                  </span>
-                  <span className="text-xl font-extrabold text-emerald-400 mt-0.5 block">{killsCount}</span>
-                </div>
-                <div className="rounded-xl bg-[#1b1f2b] border border-white/[0.07] px-3.5 py-3">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#8b93a7] block">
-                    Wipes
-                  </span>
-                  <span className="text-xl font-extrabold text-rose-400 mt-0.5 block">{wipesCount}</span>
-                </div>
-                <div className="rounded-xl bg-[#1b1f2b] border border-white/[0.07] px-3.5 py-3">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#8b93a7] block">
-                    Upload Target
-                  </span>
-                  <span className="text-xs font-bold text-[#68b5ff] mt-1.5 block truncate">
-                    {activeCertifiedGuild ? `<${activeCertifiedGuild.guildName}>` : 'Personal Log'}
-                  </span>
+                {/* Compact Inline Session Summary Bar (replaces 4 heavy stat boxes) */}
+                <div className="pt-3 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-4">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[#7e879b]">Pulls</span>
+                      <span className="font-extrabold text-white">{pullsCount}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[#7e879b]">Kills</span>
+                      <span className="font-extrabold text-emerald-400">{killsCount}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[#7e879b]">Wipes</span>
+                      <span className="font-extrabold text-rose-400">{wipesCount}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 text-[11px] text-[#8b93a7]">
+                    <span>Target:</span>
+                    <span className="font-bold text-[#68b5ff]">
+                      {activeCertifiedGuild ? `<${activeCertifiedGuild.guildName}>` : 'Personal Log'}
+                    </span>
+                    <span>•</span>
+                    <span className="capitalize text-zinc-300 font-semibold">{visibility}</span>
+                  </div>
                 </div>
               </div>
 
-              {/* Live Event Stream Console */}
-              <div className="rounded-xl bg-[#10131b] border border-white/[0.07] p-4 flex flex-col flex-1 min-h-[230px]">
-                <div className="flex items-center justify-between pb-2.5 border-b border-white/[0.06] shrink-0">
+              {/* Clean Activity Log */}
+              <div className="rounded-2xl bg-[#0f121a] border border-white/[0.06] p-4 flex flex-col flex-1 min-h-[240px]">
+                <div className="flex items-center justify-between pb-2.5 border-b border-white/[0.05] shrink-0">
                   <div className="flex items-center gap-2">
                     <Terminal className="h-3.5 w-3.5 text-[#3898ff]" />
-                    <span className="text-xs font-bold text-white tracking-wide">
-                      Combat Event Stream
+                    <span className="text-xs font-bold text-zinc-200 tracking-wide">
+                      Activity Log
                     </span>
                   </div>
                   <button
                     onClick={() => setLogs([])}
                     className="text-[11px] text-[#7e879b] hover:text-zinc-200 transition-colors cursor-pointer"
                   >
-                    Clear Feed
+                    Clear
                   </button>
                 </div>
 
-                <div className="flex-1 overflow-y-auto font-mono text-[11px] space-y-1.5 pt-2.5 pr-1 select-text">
+                <div className="flex-1 overflow-y-auto font-mono text-[11px] space-y-1.5 pt-3 pr-1 select-text">
                   {logs.length === 0 ? (
                     <p className="text-[#6c7489]">
-                      Waiting for World of Warcraft combat events... Enable /combatlog inside your raid instance.
+                      Enable /combatlog in WoW (Raids or Mythic+), then click Start Live Logging to begin streaming.
                     </p>
                   ) : (
                     logs.map((item) => (
