@@ -371,8 +371,6 @@ export const DesktopAppView: React.FC = () => {
     (async () => {
       try {
         const saved = await electron.getSettings?.();
-        let initialSession = 'The Venomous Abyss — Mythic Progression';
-        let initialAuto = true;
         let configuredPath = defaultPath;
 
         if (saved && !cancelled) {
@@ -381,7 +379,6 @@ export const DesktopAppView: React.FC = () => {
           if (typeof saved.minimizeOnClose === 'boolean') setMinimizeOnClose(saved.minimizeOnClose);
           if (typeof saved.autoLogging === 'boolean') {
             setAutoLogging(saved.autoLogging);
-            initialAuto = saved.autoLogging;
           }
           if (typeof saved.battleTag === 'string') setBattleTag(saved.battleTag);
           if (Array.isArray(saved.certifiedGuilds)) {
@@ -397,7 +394,6 @@ export const DesktopAppView: React.FC = () => {
             setVisibility(saved.selectedVisibility);
           }
           if (typeof saved.sessionName === 'string' && saved.sessionName.trim()) {
-            initialSession = saved.sessionName;
             setSessionName(saved.sessionName);
             setTempSessionName(saved.sessionName);
           }
@@ -451,22 +447,10 @@ export const DesktopAppView: React.FC = () => {
             appendLog('warn', 'WoWCombatLog.txt not created yet. Open WoW Setup if World of Warcraft is in a custom folder.');
           }
 
-          const watchRes = await electron.startWatcher?.({
-            filePath: targetPath,
-            sessionName: initialSession,
-            autoUpload: initialAuto,
-          });
-          if (watchRes && !cancelled) {
-            if (watchRes.success && watchRes.watching) {
-              setIsWatching(true);
-              setWatchMode(watchRes.mode === 'directory-wait' ? 'directory-wait' : 'file');
-              if (typeof watchRes.fileSize === 'number') setActiveLogSize(watchRes.fileSize);
-              appendLog('info', watchRes.message || 'Live encounter stream active.');
-            } else {
-              setIsWatching(false);
-              setWatchMode('idle');
-            }
-          }
+          // Live logging is strictly manual: user clicks "Start Live Logging" when ready to stream.
+          setIsWatching(false);
+          setWatchMode('idle');
+          appendLog('info', 'Ready — click Start Live Logging when you want to begin streaming.');
         }
       } catch (err) {
         appendLog('warn', `Startup notice: ${err instanceof Error ? err.message : String(err)}`);
@@ -772,7 +756,7 @@ export const DesktopAppView: React.FC = () => {
         setPathSource(res.source || 'Drive Scan');
         setActiveLogSize(res.sizeBytes || 0);
         appendLog('success', `Detected path (${res.source}): ${res.path}`);
-        await startWatchingPath(res.path);
+        if (isWatching) await startWatchingPath(res.path);
       }
     } finally {
       setIsScanning(false);
@@ -786,7 +770,7 @@ export const DesktopAppView: React.FC = () => {
       setIsAutoDetected(false);
       setPathSource('Custom Folder');
       appendLog('info', `Updated logs folder: ${selected}`);
-      await startWatchingPath(selected);
+      if (isWatching) await startWatchingPath(selected);
     }
   };
 
@@ -798,7 +782,7 @@ export const DesktopAppView: React.FC = () => {
       setPathSource('Custom File');
       await getElectron()?.saveSettings?.({ logPath: selected });
       appendLog('info', `Updated target combat log: ${selected}`);
-      await startWatchingPath(selected);
+      if (isWatching) await startWatchingPath(selected);
     }
   };
 
@@ -1693,7 +1677,7 @@ export const DesktopAppView: React.FC = () => {
                     }}
                     onBlur={() => {
                       getElectron()?.saveSettings?.({ logPath });
-                      startWatchingPath(logPath);
+                      if (isWatching) startWatchingPath(logPath);
                     }}
                     className="flex-1 min-w-[260px] h-9 rounded-md bg-[#11141d] border border-white/[0.1] px-3 font-mono text-xs text-white focus:outline-none focus:border-[#3898ff] select-text"
                   />

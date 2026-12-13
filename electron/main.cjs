@@ -1235,6 +1235,30 @@ function readNewLines(filePath) {
         if (!line.trim()) continue;
         if (liveParser) liveParser.processLine(line);
 
+        if (line.includes('CHALLENGE_MODE_START,')) {
+          const spaceIdx = line.indexOf('  ');
+          const payload = spaceIdx > 0 ? line.slice(spaceIdx + 2) : line;
+          const parts = payload.replace(/\[[^\]]*\]/, '').split(',');
+          const dungeonName = parts[1]?.replace(/"/g, '').trim() || 'Mythic+ Dungeon';
+          const keyLevel = parseInt(parts[4]?.trim() || '0', 10) || 0;
+          const label = keyLevel > 0 ? `${dungeonName} (+${keyLevel})` : dungeonName;
+
+          mainWindow?.webContents.send('combat:fight-start', {
+            bossName: label,
+            difficulty: 'Mythic+',
+            time: new Date().toLocaleTimeString(),
+            raw: line,
+          });
+
+          if (Notification.isSupported()) {
+            new Notification({
+              title: `Keystone Started: ${label}`,
+              body: `Mythic+ • Streaming to: ${currentSessionName}`,
+              silent: true,
+            }).show();
+          }
+        }
+
         if (line.includes('ENCOUNTER_START')) {
           isEncounterInProgress = true;
           const parts = line.split(',');
@@ -1310,6 +1334,7 @@ async function inspectLogFile(filePath) {
   return new Promise((resolve) => {
     const encounters = [];
     let openEncounter = null;
+    let openChallenge = null;
     let lineCount = 0;
     let latestZone = '';
     let encounterZone = '';
@@ -1330,6 +1355,54 @@ async function inspectLogFile(filePath) {
           if (candidateZone && !isIgnoredZoneName(candidateZone)) {
             latestZone = candidateZone;
           }
+        }
+        if (line.includes('CHALLENGE_MODE_START,')) {
+          const spaceIdx = line.indexOf('  ');
+          const timePart = spaceIdx > 0 ? line.slice(0, spaceIdx).trim() : '';
+          const payload = spaceIdx > 0 ? line.slice(spaceIdx + 2) : line;
+          const parts = payload.replace(/\[[^\]]*\]/, '').split(',');
+          const dungeonName = parts[1]?.replace(/"/g, '').trim() || latestZone || 'Mythic+ Dungeon';
+          const challengeModeId = parts[3]?.trim() || '0';
+          const keystoneLevel = parseInt(parts[4]?.trim() || '0', 10) || 0;
+          if (!isIgnoredZoneName(dungeonName)) {
+            latestZone = dungeonName;
+            if (!encounterZone) encounterZone = dungeonName;
+          }
+          openChallenge = {
+            challengeModeId,
+            dungeonName,
+            keystoneLevel,
+            startTime: timePart.split(' ')[1]?.split('.')[0] || timePart || '00:00:00',
+          };
+        } else if (line.includes('CHALLENGE_MODE_END,')) {
+          if (!openChallenge) continue;
+          const spaceIdx = line.indexOf('  ');
+          const timePart = spaceIdx > 0 ? line.slice(0, spaceIdx).trim() : '';
+          const payload = spaceIdx > 0 ? line.slice(spaceIdx + 2) : line;
+          const parts = payload.split(',');
+          const totalTimeMs = parseInt(parts[4]?.trim() || '0', 10) || 0;
+          if (totalTimeMs <= 0) continue; // Ignore Blizzard's zeroed pre-key CHALLENGE_MODE_END
+          const success = parts[2]?.trim() === '1';
+          const keystoneLevel = parseInt(parts[3]?.trim() || '0', 10) || openChallenge.keystoneLevel;
+          const totalSec = Math.max(1, Math.round(totalTimeMs / 1000));
+          const mins = Math.floor(totalSec / 60);
+          const secs = totalSec % 60;
+          const durationFormatted = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+          const runLabel = keystoneLevel > 0
+            ? `${openChallenge.dungeonName} (+${keystoneLevel} ${success ? 'Timed' : 'Depleted'})`
+            : `${openChallenge.dungeonName} (Mythic+)`;
+
+          encounters.push({
+            id: `enc-${encounters.length + 1}-${openChallenge.challengeModeId}`,
+            pullNumber: encounters.length + 1,
+            bossName: runLabel,
+            difficulty: 'Mythic+',
+            groupSize: 5,
+            isKill: success,
+            durationFormatted,
+            startTime: openChallenge.startTime || timePart.split(' ')[1]?.split('.')[0] || '--:--',
+          });
+          openChallenge = null;
         }
         if (line.includes('ENCOUNTER_START')) {
           const spaceIdx = line.indexOf('  ');

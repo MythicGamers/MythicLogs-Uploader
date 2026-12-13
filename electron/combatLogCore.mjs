@@ -194,6 +194,268 @@ export function createCombatLogParser(options = {}) {
   let logDate = null;
   let pullCounter = 0;
   let cur = null;
+  let activeChallenge = null;
+
+  function resolveChallengeOwner(guid) {
+    if (!activeChallenge || !guid) return null;
+    if (isPlayerGuid(guid)) return guid;
+    let g = activeChallenge.owners.get(guid);
+    let hops = 0;
+    while (g && !isPlayerGuid(g) && hops < 4) {
+      g = activeChallenge.owners.get(g);
+      hops += 1;
+    }
+    return isPlayerGuid(g) ? g : null;
+  }
+
+  function getChallengePlayer(guid) {
+    if (!activeChallenge || !isPlayerGuid(guid)) return null;
+    let cp = activeChallenge.players.get(guid);
+    if (!cp) {
+      const info = playerNames.get(guid) || { name: 'Unknown', realm: '' };
+      cp = {
+        guid,
+        name: info.name,
+        realm: info.realm,
+        class: 'Warrior',
+        spec: 'DPS',
+        role: 'dps',
+        itemLevel: 0,
+        damage: 0,
+        healing: 0,
+        damageTaken: 0,
+        deaths: 0,
+        abil: new Map(),
+        heal: new Map(),
+      };
+      activeChallenge.players.set(guid, cp);
+    }
+    return cp;
+  }
+
+  function startChallengeMode(payload, t, line, sp) {
+    if (!logDate) logDate = parseDate(line, sp);
+    const affixMatch = payload.match(/\[([^\]]*)\]/);
+    const affixes = affixMatch
+      ? affixMatch[1]
+          .split(',')
+          .map((x) => parseInt(x.trim(), 10))
+          .filter((n) => Number.isFinite(n) && n > 0)
+      : [];
+    const cleanedPayload = payload.replace(/\[[^\]]*\]/, '');
+    const f = splitFields(cleanedPayload);
+    const dungeonName = unquote(f[1]) || zoneName || 'Mythic+ Dungeon';
+    const instanceId = parseInt(f[2], 10) || 0;
+    const challengeModeId = parseInt(f[3], 10) || 0;
+    const keystoneLevel = parseInt(f[4], 10) || 0;
+    if (dungeonName && !/^unknown/i.test(dungeonName)) zoneName = dungeonName;
+    activeChallenge = {
+      dungeonName,
+      instanceId,
+      challengeModeId,
+      keystoneLevel,
+      affixes,
+      startClock: t,
+      players: new Map(),
+      owners: new Map(),
+      deaths: 0,
+      pullRefs: [],
+    };
+  }
+
+  function recordChallengeEvent(ev, f) {
+    if (!activeChallenge) return;
+    if (ev === 'SPELL_SUMMON') {
+      if (f[1] && f[5]) activeChallenge.owners.set(f[5], f[1]);
+      return;
+    }
+    if (ev === 'UNIT_DIED') {
+      if (isPlayerGuid(f[5])) {
+        activeChallenge.deaths += 1;
+        const cp = getChallengePlayer(f[5]);
+        if (cp) cp.deaths += 1;
+      }
+      return;
+    }
+    if (
+      ev === 'SPELL_DAMAGE' ||
+      ev === 'SPELL_PERIODIC_DAMAGE' ||
+      ev === 'RANGE_DAMAGE' ||
+      ev === 'SWING_DAMAGE' ||
+      ev === 'DAMAGE_SPLIT' ||
+      ev === 'SWING_DAMAGE_LANDED' ||
+      ev === 'SPELL_DAMAGE_SUPPORT' ||
+      ev === 'SPELL_PERIODIC_DAMAGE_SUPPORT' ||
+      ev === 'RANGE_DAMAGE_SUPPORT' ||
+      ev === 'SWING_DAMAGE_LANDED_SUPPORT'
+    ) {
+      const isSwing = ev.startsWith('SWING_');
+      const ai = isSwing ? 28 : 31;
+      let amt = +f[ai] || 0;
+      const overkill = +f[ai + 2] || 0;
+      if (overkill > 0) amt = Math.max(0, amt - overkill);
+      if (amt <= 0) return;
+      const destGuid = f[5];
+      if (isPlayerGuid(destGuid)) {
+        const dp = getChallengePlayer(destGuid);
+        if (dp) dp.damageTaken += amt;
+        return;
+      }
+      const owner = resolveChallengeOwner(f[1]);
+      if (!owner) return;
+      const cp = getChallengePlayer(owner);
+      if (!cp) return;
+      cp.damage += amt;
+      const spellId = isSwing ? 1 : parseInt(f[9], 10) || 0;
+      const spellName = isSwing ? 'Melee' : unquote(f[10]) || spellNames.get(spellId) || `Spell ${spellId}`;
+      let ab = cp.abil.get(spellId);
+      if (!ab) {
+        ab = { id: spellId, name: spellName, total: 0, count: 0 };
+        cp.abil.set(spellId, ab);
+      }
+      ab.total += amt;
+      ab.count += 1;
+      return;
+    }
+    if (ev === 'SPELL_HEAL' || ev === 'SPELL_PERIODIC_HEAL') {
+      const amt = +f[31] || 0;
+      const over = +f[33] || 0;
+      const absorbed = +f[34] || 0;
+      const eff = Math.max(0, amt - over) + absorbed;
+      if (eff <= 0) return;
+      const owner = resolveChallengeOwner(f[1]);
+      if (!owner) return;
+      const cp = getChallengePlayer(owner);
+      if (!cp) return;
+      cp.healing += eff;
+      const spellId = parseInt(f[9], 10) || 0;
+      const spellName = unquote(f[10]) || spellNames.get(spellId) || `Spell ${spellId}`;
+      let ab = cp.heal.get(spellId);
+      if (!ab) {
+        ab = { id: spellId, name: spellName, total: 0, count: 0 };
+        cp.heal.set(spellId, ab);
+      }
+      ab.total += eff;
+      ab.count += 1;
+    }
+  }
+
+  function finishChallengeMode(payload) {
+    if (!activeChallenge) return;
+    const f = splitFields(payload);
+    const totalTimeMs = parseInt(f[4], 10) || 0;
+    if (totalTimeMs <= 0) return; // Ignore Blizzard's zeroed pre-key CHALLENGE_MODE_END
+
+    const ch = activeChallenge;
+    activeChallenge = null;
+    const success = parseInt(f[2], 10) === 1;
+    const keystoneLevel = parseInt(f[3], 10) || ch.keystoneLevel;
+    const keystoneScore = Math.round((parseFloat(f[5]) || 0) * 10) / 10;
+    const durationSeconds = Math.max(1, Math.round(totalTimeMs / 1000));
+    const durationExact = Math.max(0.1, totalTimeMs / 1000);
+
+    for (const ref of ch.pullRefs) {
+      ref.timed = success;
+      ref.keystoneLevel = keystoneLevel;
+    }
+
+    const players = Array.from(ch.players.values())
+      .filter((cp) => cp.damage > 0 || cp.healing > 0)
+      .map((cp) => {
+        const info = playerNames.get(cp.guid);
+        const name = (cp.name && cp.name !== 'Unknown' ? cp.name : info?.name) || 'Unknown';
+        const realm = cp.realm || info?.realm || '';
+        const abilities = Array.from(cp.abil.values())
+          .sort((a, b) => b.total - a.total)
+          .slice(0, 12)
+          .map((a) => ({
+            id: a.id,
+            name: a.name,
+            total: a.total,
+            count: a.count,
+            critCount: 0,
+            critRate: 0,
+            min: 0,
+            max: 0,
+          }));
+        const healAbilities = Array.from(cp.heal.values())
+          .sort((a, b) => b.total - a.total)
+          .slice(0, 12)
+          .map((a) => ({
+            id: a.id,
+            name: a.name,
+            total: a.total,
+            count: a.count,
+            critCount: 0,
+            critRate: 0,
+            min: 0,
+            max: 0,
+          }));
+        return {
+          guid: cp.guid,
+          name,
+          realm,
+          class: cp.class,
+          spec: cp.spec,
+          role: cp.role,
+          itemLevel: cp.itemLevel,
+          damage: cp.damage,
+          dps: Math.round(cp.damage / durationExact),
+          healing: cp.healing,
+          hps: Math.round(cp.healing / durationExact),
+          overhealing: 0,
+          damageTaken: cp.damageTaken,
+          dtps: Math.round(cp.damageTaken / durationExact),
+          deaths: cp.deaths,
+          exactIlvlParse: -1,
+          parse: -1,
+          abilities,
+          healAbilities,
+          damageTakenAbilities: [],
+        };
+      })
+      .sort((a, b) => b.dps - a.dps);
+
+    if (players.length === 0) return;
+
+    pullCounter += 1;
+    const runPull = {
+      id: `pull-${pullCounter}`,
+      pullNumber: pullCounter,
+      encounterId: ch.challengeModeId,
+      bossName: ch.dungeonName,
+      zoneName: ch.dungeonName,
+      dungeonName: ch.dungeonName,
+      difficulty: 'Mythic+',
+      durationSeconds,
+      durationFormatted: fmtClock(durationSeconds),
+      isKill: success,
+      timed: success,
+      isMythicPlusRun: true,
+      keystoneLevel,
+      challengeModeId: ch.challengeModeId,
+      affixes: ch.affixes,
+      keystoneScore,
+      totalDeaths: ch.deaths,
+      wipePercentage: success ? 0 : 1,
+      startTime: 0,
+      endTime: totalTimeMs,
+      totalDamage: players.reduce((s, p) => s + p.damage, 0),
+      totalHealing: players.reduce((s, p) => s + p.healing, 0),
+      totalDamageTaken: players.reduce((s, p) => s + p.damageTaken, 0),
+      players,
+      deaths: [],
+      parserVersion: 6,
+    };
+
+    const shouldEmit = !options.shouldEmitPull || Boolean(options.shouldEmitPull(runPull.pullNumber, runPull.encounterId));
+    if (shouldEmit) {
+      if (options.retainPulls !== false) {
+        pulls.push(runPull);
+      }
+      if (options.onPull) options.onPull(runPull);
+    }
+  }
 
   function rememberPlayer(guid, rawName) {
     if (!rawName || playerNames.has(guid)) return;
@@ -921,7 +1183,11 @@ export function createCombatLogParser(options = {}) {
     const ev = comma === -1 ? rawLine.slice(sp + 2).trim() : rawLine.slice(sp + 2, comma);
 
     if (!cur) {
-      if (ev === 'ENCOUNTER_START') {
+      if (ev === 'CHALLENGE_MODE_START') {
+        startChallengeMode(rawLine.slice(sp + 2).trimEnd(), parseClock(rawLine, sp), rawLine, sp);
+      } else if (ev === 'CHALLENGE_MODE_END') {
+        finishChallengeMode(rawLine.slice(sp + 2).trimEnd());
+      } else if (ev === 'ENCOUNTER_START') {
         const f = splitFields(rawLine.slice(sp + 2).trimEnd());
         startPull(f, parseClock(rawLine, sp), rawLine, sp);
       } else if (ev === 'ZONE_CHANGE') {
@@ -931,6 +1197,11 @@ export function createCombatLogParser(options = {}) {
       } else if (ev === 'MAP_CHANGE') {
         const f = splitFields(rawLine.slice(sp + 2).trimEnd());
         mapBounds.set(+f[1], { name: unquote(f[2]), x0: +f[3], x1: +f[4], y0: +f[5], y1: +f[6] });
+      } else if (activeChallenge && (ev === 'SPELL_SUMMON' || ev === 'UNIT_DIED' || ev.includes('_DAMAGE') || ev.includes('_HEAL'))) {
+        const f = splitFields(rawLine.slice(sp + 2).trimEnd());
+        if (isPlayerGuid(f[1])) rememberPlayer(f[1], f[2]);
+        if (isPlayerGuid(f[5])) rememberPlayer(f[5], f[6]);
+        recordChallengeEvent(ev, f);
       } else if (ev.startsWith('SPELL_AURA_APPLIED') || ev === 'SPELL_CAST_SUCCESS') {
         // Keep learning spell names between pulls so pre-pull buffs can be labelled.
         const f = rawLine.slice(sp + 2, sp + 400).split(',');
@@ -945,6 +1216,10 @@ export function createCombatLogParser(options = {}) {
 
     const payload = rawLine.slice(sp + 2).trimEnd();
 
+    if (ev === 'CHALLENGE_MODE_END') {
+      finishChallengeMode(payload);
+      return;
+    }
     if (ev === 'ENCOUNTER_END') {
       finishPull(splitFields(payload), relTime(parseClock(rawLine, sp)));
       return;
@@ -972,6 +1247,7 @@ export function createCombatLogParser(options = {}) {
     const t = relTime(parseClock(rawLine, sp));
     if (isPlayerGuid(f[1])) rememberPlayer(f[1], f[2]);
     if (isPlayerGuid(f[5])) rememberPlayer(f[5], f[6]);
+    if (activeChallenge) recordChallengeEvent(ev, f);
 
     switch (ev) {
       case 'SPELL_DAMAGE':
@@ -1787,8 +2063,31 @@ export function createCombatLogParser(options = {}) {
       dispelsData,
       resourcesData,
       ...(replay ? { replay } : {}),
-      parserVersion: 5,
+      ...(activeChallenge && pull.difficulty === 'Mythic+'
+        ? {
+            isMythicPlusRun: false,
+            keystoneLevel: activeChallenge.keystoneLevel,
+            challengeModeId: activeChallenge.challengeModeId,
+            dungeonName: activeChallenge.dungeonName,
+            affixes: activeChallenge.affixes,
+          }
+        : {}),
+      parserVersion: 6,
     };
+    if (activeChallenge && pull.difficulty === 'Mythic+') {
+      for (const p of players) {
+        const cp = getChallengePlayer(p.guid);
+        if (cp) {
+          if (p.name && p.name !== 'Unknown') cp.name = p.name;
+          if (p.realm) cp.realm = p.realm;
+          if (p.class) cp.class = p.class;
+          if (p.spec && p.spec !== 'DPS') cp.spec = p.spec;
+          if (p.role) cp.role = p.role;
+          if (p.itemLevel > 0) cp.itemLevel = p.itemLevel;
+        }
+      }
+      activeChallenge.pullRefs.push(builtPull);
+    }
     const shouldEmit = !options.shouldEmitPull || Boolean(options.shouldEmitPull(pull.index, pull.encounterId));
     if (shouldEmit) {
       if (options.retainPulls !== false) {
