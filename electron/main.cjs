@@ -104,10 +104,12 @@ function initAutoUpdater() {
   });
 
   autoUpdater.on('error', (err) => {
+    const msg = err?.message ? String(err.message).slice(0, 220) : 'Update check failed.';
     broadcastUpdateState({
       status: 'error',
-      error: err?.message ? String(err.message).slice(0, 220) : 'Update check failed.',
+      error: msg,
     });
+    mainWindow?.webContents.send('combat:event', { type: 'warn', text: `Updater error: ${msg}` });
   });
 
   // Initial background check 10s after launch, then every 4 hours
@@ -704,6 +706,11 @@ async function performSafeUpdateInstall({ fromTray = false } = {}) {
   }
   // Wait briefly for any queued upload chain to settle (max 5s)
   await Promise.race([liveUploadChain.catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+  const cachedInstallerPath =
+    autoUpdater?.downloadedUpdateHelper?.file ||
+    autoUpdater?.installerPath ||
+    null;
+
   isQuitting = true;
   stopBnetPolling();
   stopWatcher();
@@ -711,13 +718,31 @@ async function performSafeUpdateInstall({ fromTray = false } = {}) {
     try { tray.destroy(); } catch {}
     tray = null;
   }
-  setImmediate(() => {
+
+  // On Windows, unsigned NSIS installers in Program Files can be silently blocked by spawn/elevate.exe.
+  // Launching the downloaded NSIS installer directly via shell.openPath uses native ShellExecuteW (clean UAC)
+  // and falls back to autoUpdater.quitAndInstall if no cached path is exposed.
+  setImmediate(async () => {
     app.removeAllListeners('window-all-closed');
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.removeAllListeners('close');
       mainWindow.close();
     }
-    autoUpdater.quitAndInstall(false, true);
+    if (process.platform === 'win32' && cachedInstallerPath && fs.existsSync(cachedInstallerPath)) {
+      try {
+        const openErr = await shell.openPath(cachedInstallerPath);
+        if (!openErr) {
+          app.exit(0);
+          return;
+        }
+      } catch {}
+    }
+    try {
+      autoUpdater.quitAndInstall(false, true);
+    } catch (err) {
+      console.error('quitAndInstall failed:', err);
+      app.quit();
+    }
   });
   return { ok: true };
 }

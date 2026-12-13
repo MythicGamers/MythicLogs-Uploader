@@ -1204,7 +1204,7 @@ export const DesktopAppView: React.FC = () => {
                   </p>
                   <p className="text-[11px] text-zinc-300">
                     {updateState.status === 'downloaded'
-                      ? 'Restart whenever your raid pull finishes, or it will install automatically on next close.'
+                      ? 'Click Restart & Install to launch the installer (live logging is never interrupted mid-pull).'
                       : 'Downloading in the background — live combat logging continues uninterrupted.'}
                   </p>
                 </div>
