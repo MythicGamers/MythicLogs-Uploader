@@ -690,7 +690,7 @@ async function performSafeUpdateInstall({ fromTray = false } = {}) {
   if (updateState.status !== 'downloaded') {
     return { ok: false, error: 'No downloaded update is ready to install yet.' };
   }
-  if (isEncounterInProgress || isUploadingLive) {
+  if ((activeWatcher || activeDirWatcher || livePollTimer) && (isEncounterInProgress || isUploadingLive)) {
     const msg = 'Update paused — finish the current boss pull so your live combat log is not interrupted.';
     mainWindow?.webContents.send('combat:event', { type: 'warn', text: msg });
     if (fromTray && Notification.isSupported()) {
@@ -1172,6 +1172,7 @@ function stopWatcher() {
   liveGeneration++;
   liveReady = false;
   liveParser = null;
+  isEncounterInProgress = false;
   if (livePollTimer) {
     clearInterval(livePollTimer);
     livePollTimer = null;
@@ -1282,6 +1283,7 @@ function readNewLines(filePath) {
         }
 
         if (line.includes('ENCOUNTER_END')) {
+          isEncounterInProgress = false;
           const parts = line.split(',');
           const bossName = parts[2]?.replace(/"/g, '') || 'Boss';
           const difficultyText = difficultyLabelFromId(parts[3]);
