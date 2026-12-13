@@ -706,7 +706,18 @@ async function performSafeUpdateInstall({ fromTray = false } = {}) {
   isQuitting = true;
   stopBnetPolling();
   stopWatcher();
-  autoUpdater.quitAndInstall(false, true);
+  if (tray) {
+    try { tray.destroy(); } catch {}
+    tray = null;
+  }
+  setImmediate(() => {
+    app.removeAllListeners('window-all-closed');
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.removeAllListeners('close');
+      mainWindow.close();
+    }
+    autoUpdater.quitAndInstall(false, true);
+  });
   return { ok: true };
 }
 
