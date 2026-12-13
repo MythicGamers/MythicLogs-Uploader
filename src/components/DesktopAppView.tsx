@@ -201,6 +201,12 @@ interface ElectronBridge {
     sessionName?: string;
     time?: string;
   }) => void) => (() => void) | void;
+  onModeDetected?: (cb: (data: {
+    kind: 'raid' | 'mythic-plus';
+    selectedGuildKey?: string;
+    raidMode?: string;
+    label?: string;
+  }) => void) => (() => void) | void;
 }
 
 function getElectron(): ElectronBridge | undefined {
@@ -231,7 +237,7 @@ export const DesktopAppView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>('live');
 
   // Live session state
-  const [sessionName, setSessionName] = useState('The Venomous Abyss — Mythic Progression');
+  const [sessionName, setSessionName] = useState('');
   const [isEditingSession, setIsEditingSession] = useState(false);
   const [tempSessionName, setTempSessionName] = useState(sessionName);
   const [isWatching, setIsWatching] = useState(false);
@@ -330,12 +336,6 @@ export const DesktopAppView: React.FC = () => {
       const mplusMode = 'Mythic+ Keystones (Season 2)';
       setRaidMode(mplusMode);
       getElectron()?.saveSettings?.({ selectedRaidMode: mplusMode });
-      if (sessionName === 'The Venomous Abyss — Mythic Progression') {
-        const nextTitle = 'Midnight Season 2 — Mythic+ Keystones';
-        setSessionName(nextTitle);
-        setTempSessionName(nextTitle);
-        getElectron()?.saveSettings?.({ sessionName: nextTitle });
-      }
     } else {
       const firstGuild = certifiedGuilds.find((g) => g.canUpload);
       if (firstGuild && selectedGuildKey === 'personal') {
@@ -345,12 +345,6 @@ export const DesktopAppView: React.FC = () => {
         (firstGuild?.raidModes && firstGuild.raidModes[0]) || DEFAULT_RAID_MODES[0];
       setRaidMode(nextRaidMode);
       getElectron()?.saveSettings?.({ selectedRaidMode: nextRaidMode });
-      if (sessionName === 'Midnight Season 2 — Mythic+ Keystones') {
-        const nextTitle = 'The Venomous Abyss — Mythic Progression';
-        setSessionName(nextTitle);
-        setTempSessionName(nextTitle);
-        getElectron()?.saveSettings?.({ sessionName: nextTitle });
-      }
     }
   };
 
@@ -422,9 +416,14 @@ export const DesktopAppView: React.FC = () => {
           if (saved.selectedVisibility === 'public' || saved.selectedVisibility === 'unlisted' || saved.selectedVisibility === 'private') {
             setVisibility(saved.selectedVisibility);
           }
-          if (typeof saved.sessionName === 'string' && saved.sessionName.trim()) {
-            setSessionName(saved.sessionName);
-            setTempSessionName(saved.sessionName);
+          if (typeof saved.sessionName === 'string') {
+            const cleaned = saved.sessionName.trim();
+            const isLegacyDefault =
+              cleaned === 'The Venomous Abyss — Mythic Progression' ||
+              cleaned === 'Midnight Season 2 — Mythic+ Keystones';
+            const nextVal = isLegacyDefault ? '' : cleaned;
+            setSessionName(nextVal);
+            setTempSessionName(nextVal);
           }
           if (typeof saved.logPath === 'string' && saved.logPath.trim()) {
             configuredPath = saved.logPath;
@@ -553,6 +552,15 @@ export const DesktopAppView: React.FC = () => {
       ]);
     });
 
+    const offMode = electron.onModeDetected?.((data) => {
+      if (cancelled) return;
+      if (data.kind === 'mythic-plus' || data.kind === 'raid') {
+        setSessionKind(data.kind);
+      }
+      if (data.selectedGuildKey) setSelectedGuildKey(data.selectedGuildKey);
+      if (data.raidMode) setRaidMode(data.raidMode);
+    });
+
     return () => {
       cancelled = true;
       if (typeof offAuth === 'function') offAuth();
@@ -561,6 +569,7 @@ export const DesktopAppView: React.FC = () => {
       if (typeof offCombatEv === 'function') offCombatEv();
       if (typeof offStart === 'function') offStart();
       if (typeof offEnd === 'function') offEnd();
+      if (typeof offMode === 'function') offMode();
     };
   }, []);
 
@@ -816,11 +825,15 @@ export const DesktopAppView: React.FC = () => {
   };
 
   const handleSaveSessionName = async () => {
-    const trimmed = tempSessionName.trim() || 'Raid Session';
+    const trimmed = tempSessionName.trim();
     setSessionName(trimmed);
+    setTempSessionName(trimmed);
     setIsEditingSession(false);
     await getElectron()?.updateSessionName?.(trimmed);
-    appendLog('info', `Session renamed to "${trimmed}".`);
+    appendLog(
+      'info',
+      trimmed ? `Session title set to "${trimmed}".` : 'Session title cleared — will auto-name from detected Raid or Mythic+ Dungeon.'
+    );
   };
 
   const handleSplitLog = async () => {
@@ -1344,9 +1357,14 @@ export const DesktopAppView: React.FC = () => {
 
                 {/* Live Session Title */}
                 <div className="space-y-1.5">
-                  <label className="text-[10px] font-bold uppercase tracking-wider text-[#7e879b] block">
-                    Report Title
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-[#7e879b]">
+                      Report Title (Optional)
+                    </label>
+                    <span className="text-[10px] text-[#6c7489]">
+                      {sessionName ? 'Custom title active' : 'Auto-named from detected Raid or Dungeon'}
+                    </span>
+                  </div>
                   <div className="flex items-center gap-2">
                     <div className="relative flex-1">
                       <input
@@ -1368,12 +1386,8 @@ export const DesktopAppView: React.FC = () => {
                             e.currentTarget.blur();
                           }
                         }}
-                        placeholder={
-                          sessionKind === 'mythic-plus'
-                            ? 'e.g. Midnight Season 2 — Mythic+ Keystones'
-                            : 'e.g. The Venomous Abyss — Mythic Progression'
-                        }
-                        className="w-full h-10 rounded-xl bg-[#090b11] border border-white/[0.09] hover:border-white/[0.16] focus:border-purple-500 pl-3.5 pr-9 text-xs font-bold text-white focus:outline-none transition-colors select-text"
+                        placeholder="Leave empty to auto-name from detected Raid or Mythic+ Dungeon"
+                        className="w-full h-10 rounded-xl bg-[#090b11] border border-white/[0.09] hover:border-white/[0.16] focus:border-purple-500 pl-3.5 pr-9 text-xs font-bold text-white placeholder-[#5e667a] placeholder:font-normal focus:outline-none transition-colors select-text"
                       />
                       <FileEdit className="h-3.5 w-3.5 text-[#5e667a] pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" />
                     </div>

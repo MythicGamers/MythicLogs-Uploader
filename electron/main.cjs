@@ -137,7 +137,8 @@ async function triggerUpdateCheck() {
 }
 
 // Active raid session state
-let currentSessionName = 'The Venomous Abyss — Mythic Progression';
+let currentSessionName = '';
+let lastDetectedLiveKind = '';
 let autoUploadEnabled = true;
 let sessionPullsCount = 0;
 // Live logging: every line the game appends goes through the shared parser, and each pull
@@ -219,7 +220,7 @@ const defaultSettings = {
   currentRegion: 'EU',
   selectedRaidMode: 'Primary Progression (Mythic)',
   selectedVisibility: 'public',
-  sessionName: 'The Venomous Abyss — Mythic Progression',
+  sessionName: '',
   logPath: 'C:\\Program Files (x86)\\World of Warcraft\\_retail_\\Logs\\WoWCombatLog.txt',
   recentUploads: [],
 };
@@ -827,7 +828,8 @@ function startWatcher(options = {}) {
   stopWatcher();
 
   let filePath = options.filePath || appSettings.logPath;
-  currentSessionName = options.sessionName || appSettings.sessionName || defaultSettings.sessionName;
+  currentSessionName =
+    options.sessionName !== undefined ? String(options.sessionName || '').trim() : String(appSettings.sessionName || '').trim();
   autoUploadEnabled = options.autoUpload !== undefined ? options.autoUpload : appSettings.autoLogging;
 
   const safeStart = assertSafeLocalPathSync(filePath);
@@ -1137,21 +1139,86 @@ async function sendLivePullItem(item) {
   }
 }
 
+function resolveAutoSessionTitle(pull) {
+  const isMplus =
+    String(pull?.difficulty || '').toLowerCase() === 'mythic+' ||
+    Boolean(pull?.isMythicPlusRun) ||
+    Number(pull?.keystoneLevel || 0) > 0;
+  if (isMplus) {
+    const dungeon = String(pull?.dungeonName || pull?.zoneName || pull?.bossName || 'Mythic+ Dungeon').trim();
+    const keyLvl = Number(pull?.keystoneLevel || 0);
+    return keyLvl > 0 ? `${dungeon} (+${keyLvl})` : dungeon;
+  }
+  return resolveRaidZoneFromBoss(pull?.bossName || '') || pull?.zoneName || pull?.bossName || 'Raid Report';
+}
+
+function autoSwitchLiveMode(kind, label = '') {
+  if (kind !== 'raid' && kind !== 'mythic-plus') return;
+  if (lastDetectedLiveKind === kind) return;
+  lastDetectedLiveKind = kind;
+
+  if (kind === 'mythic-plus') {
+    const nextMode = 'Mythic+ Keystones (Season 2)';
+    const nextGuildKey = 'personal';
+    const changed = appSettings.selectedRaidMode !== nextMode || appSettings.selectedGuildKey !== nextGuildKey;
+    appSettings.selectedRaidMode = nextMode;
+    appSettings.selectedGuildKey = nextGuildKey;
+    if (changed) saveSettings(appSettings);
+    mainWindow?.webContents.send('combat:mode-detected', {
+      kind: 'mythic-plus',
+      selectedGuildKey: nextGuildKey,
+      raidMode: nextMode,
+      label,
+    });
+    mainWindow?.webContents.send('combat:event', {
+      type: 'info',
+      text: `Auto-switched to Mythic+ Keystones (Personal Log)${label ? ` — ${label}` : ''}.`,
+    });
+  } else {
+    const guilds = Array.isArray(appSettings.certifiedGuilds) ? appSettings.certifiedGuilds : [];
+    const firstGuild = guilds.find((g) => g && g.canUpload);
+    const nextGuildKey = firstGuild ? firstGuild.key : appSettings.selectedGuildKey || 'personal';
+    const nextMode =
+      (firstGuild && Array.isArray(firstGuild.raidModes) && firstGuild.raidModes.find((m) => !String(m).toLowerCase().includes('mythic+'))) ||
+      'Primary Progression (Mythic)';
+    const changed = appSettings.selectedRaidMode !== nextMode || appSettings.selectedGuildKey !== nextGuildKey;
+    appSettings.selectedRaidMode = nextMode;
+    appSettings.selectedGuildKey = nextGuildKey;
+    if (changed) saveSettings(appSettings);
+    mainWindow?.webContents.send('combat:mode-detected', {
+      kind: 'raid',
+      selectedGuildKey: nextGuildKey,
+      raidMode: nextMode,
+      label,
+    });
+    mainWindow?.webContents.send('combat:event', {
+      type: 'info',
+      text: `Auto-switched to Raid mode${firstGuild ? ` (<${firstGuild.guildName}>)` : ''}${label ? ` — ${label}` : ''}.`,
+    });
+  }
+}
+
 function queueLivePull(pull, filePath) {
   isEncounterInProgress = false;
   liveUploadChain = liveUploadChain
     .then(async () => {
       if (!autoUploadEnabled) return;
+      const isMplusPull =
+        String(pull?.difficulty || '').toLowerCase() === 'mythic+' ||
+        Boolean(pull?.isMythicPlusRun) ||
+        Number(pull?.keystoneLevel || 0) > 0;
+      const raid = resolveRaidZoneFromBoss(pull.bossName);
+      if (raid) pull.zoneName = raid;
+      autoSwitchLiveMode(isMplusPull ? 'mythic-plus' : 'raid', isMplusPull ? (pull.dungeonName || pull.zoneName || '') : (raid || pull.zoneName || pull.bossName || ''));
       const certGuild = getActiveCertifiedGuild();
       const targetGuild = certGuild ? certGuild.guildName : 'Personal Log';
       const targetRealm = certGuild ? certGuild.realm : '';
       const targetRegion = certGuild ? certGuild.region : appSettings.currentRegion || 'EU';
-      const raid = resolveRaidZoneFromBoss(pull.bossName);
-      if (raid) pull.zoneName = raid;
       pull.players.forEach((pl) => {
         if (!pl.realm) pl.realm = targetRealm || '';
       });
-      const reportId = getOrCreateLiveReportId(filePath, currentSessionName, targetGuild);
+      const effectiveTitle = String(currentSessionName || '').trim() || resolveAutoSessionTitle(pull);
+      const reportId = getOrCreateLiveReportId(filePath, effectiveTitle, targetGuild);
       const logDate = ((liveParser && liveParser.logDate) || new Date()).toLocaleDateString('en-US', {
         month: 'short',
         day: 'numeric',
@@ -1161,7 +1228,7 @@ function queueLivePull(pull, filePath) {
         pull,
         filePath,
         reportId,
-        sessionName: currentSessionName,
+        sessionName: effectiveTitle,
         guild: targetGuild,
         realm: targetRealm,
         region: targetRegion,
@@ -1254,6 +1321,7 @@ function readNewLines(filePath) {
           const dungeonName = parts[1]?.replace(/"/g, '').trim() || 'Mythic+ Dungeon';
           const keyLevel = parseInt(parts[4]?.trim() || '0', 10) || 0;
           const label = keyLevel > 0 ? `${dungeonName} (+${keyLevel})` : dungeonName;
+          autoSwitchLiveMode('mythic-plus', label);
 
           mainWindow?.webContents.send('combat:fight-start', {
             bossName: label,
@@ -1265,7 +1333,7 @@ function readNewLines(filePath) {
           if (Notification.isSupported()) {
             new Notification({
               title: `Keystone Started: ${label}`,
-              body: `Mythic+ • Streaming to: ${currentSessionName}`,
+              body: `Mythic+ • Streaming to: ${currentSessionName || label}`,
               silent: true,
             }).show();
           }
@@ -1275,7 +1343,13 @@ function readNewLines(filePath) {
           isEncounterInProgress = true;
           const parts = line.split(',');
           const bossName = parts[2]?.replace(/"/g, '') || 'Unknown Boss';
+          const diffId = parseInt(parts[3]?.trim() || '0', 10) || 0;
           const difficultyText = difficultyLabelFromId(parts[3]);
+          if (diffId === 8) {
+            autoSwitchLiveMode('mythic-plus', bossName);
+          } else if (diffId === 14 || diffId === 15 || diffId === 16 || diffId === 17) {
+            autoSwitchLiveMode('raid', resolveRaidZoneFromBoss(bossName) || bossName);
+          }
 
           mainWindow?.webContents.send('combat:fight-start', {
             bossName,
@@ -1287,7 +1361,7 @@ function readNewLines(filePath) {
           if (Notification.isSupported()) {
             new Notification({
               title: `Encounter Started: ${bossName}`,
-              body: `${difficultyText} • Streaming to: ${currentSessionName}`,
+              body: `${difficultyText} • Streaming to: ${currentSessionName || resolveRaidZoneFromBoss(bossName) || bossName}`,
               silent: true,
             }).show();
           }

@@ -87,6 +87,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('combat:fight-uploaded', handler);
     return () => ipcRenderer.removeListener('combat:fight-uploaded', handler);
   },
+  onModeDetected: (callback) => {
+    const handler = (_event, value) => callback(value);
+    ipcRenderer.on('combat:mode-detected', handler);
+    return () => ipcRenderer.removeListener('combat:mode-detected', handler);
+  },
   onTrayAction: (callback) => {
     const handler = (_event, value) => callback(value);
     ipcRenderer.on('tray:action', handler);
