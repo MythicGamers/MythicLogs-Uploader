@@ -12,19 +12,16 @@ import {
   FileEdit,
   Terminal,
   ShieldCheck,
-  ShieldAlert,
   Play,
   Pause,
   FileText,
   Power,
-  CheckCircle2,
   Minus,
   Square,
   X,
   Check,
   AlertCircle,
   Loader2,
-  ChevronRight,
   Globe,
   Lock,
   Link2,
@@ -322,6 +319,41 @@ export const DesktopAppView: React.FC = () => {
     }
   };
 
+  // Session content type ('raid' vs 'mythic-plus') & collapsible console drawer
+  const [sessionKind, setSessionKind] = useState<'raid' | 'mythic-plus'>('raid');
+  const [showConsole, setShowConsole] = useState<boolean>(false);
+
+  const handleSwitchSessionKind = (nextKind: 'raid' | 'mythic-plus') => {
+    setSessionKind(nextKind);
+    if (nextKind === 'mythic-plus') {
+      void handleSelectGuildKey('personal');
+      const mplusMode = 'Mythic+ Keystones (Season 2)';
+      setRaidMode(mplusMode);
+      getElectron()?.saveSettings?.({ selectedRaidMode: mplusMode });
+      if (sessionName === 'The Venomous Abyss — Mythic Progression') {
+        const nextTitle = 'Midnight Season 2 — Mythic+ Keystones';
+        setSessionName(nextTitle);
+        setTempSessionName(nextTitle);
+        getElectron()?.saveSettings?.({ sessionName: nextTitle });
+      }
+    } else {
+      const firstGuild = certifiedGuilds.find((g) => g.canUpload);
+      if (firstGuild && selectedGuildKey === 'personal') {
+        void handleSelectGuildKey(firstGuild.key);
+      }
+      const nextRaidMode =
+        (firstGuild?.raidModes && firstGuild.raidModes[0]) || DEFAULT_RAID_MODES[0];
+      setRaidMode(nextRaidMode);
+      getElectron()?.saveSettings?.({ selectedRaidMode: nextRaidMode });
+      if (sessionName === 'Midnight Season 2 — Mythic+ Keystones') {
+        const nextTitle = 'The Venomous Abyss — Mythic Progression';
+        setSessionName(nextTitle);
+        setTempSessionName(nextTitle);
+        getElectron()?.saveSettings?.({ sessionName: nextTitle });
+      }
+    }
+  };
+
   // Live Console Feed
   const [logs, setLogs] = useState<LogEntry[]>(() => [
     {
@@ -345,11 +377,6 @@ export const DesktopAppView: React.FC = () => {
     const mplusLabel = 'Mythic+ Keystones (Season 2)';
     return base.includes(mplusLabel) ? base : [...base, mplusLabel];
   }, [activeCertifiedGuild]);
-
-  const blockedGuilds = useMemo(
-    () => certifiedGuilds.filter((g) => !g.canUpload),
-    [certifiedGuilds]
-  );
 
   const appendLog = (type: LogEntry['type'], text: string, time?: string) => {
     setLogs((prev) => [
@@ -873,35 +900,32 @@ export const DesktopAppView: React.FC = () => {
   ];
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#141720] text-[#e4e8f0] select-none overflow-hidden border border-white/[0.08] font-sans">
+    <div className="h-screen w-screen flex flex-col bg-[#090b11] text-[#e4e8f0] select-none overflow-hidden border border-white/[0.07] font-sans">
       {/* ===================================================================== */}
-      {/* UNIFIED TOP WINDOW BAR (Exact #141720 body surface, no duplicate nav) */}
+      {/* MINIMALIST TOP WINDOW BAR                                             */}
       {/* ===================================================================== */}
       <header
         style={dragRegionStyle}
-        className="h-10 bg-[#141720] pl-4 pr-2 flex items-center justify-end shrink-0"
+        className="h-9 bg-[#0e1118] border-b border-white/[0.05] pl-4 pr-2 flex items-center justify-between shrink-0"
       >
-        <div style={noDragStyle} className="flex items-center gap-2">
-          <div className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-white/[0.03] border border-white/[0.06] text-[11px]">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                isWatching ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]' : 'bg-zinc-500'
-              }`}
-            />
-            <span className="font-semibold text-zinc-200">
-              {isWatching ? 'Online' : 'Standby'}
-            </span>
-          </div>
+        <div className="flex items-center gap-2 text-[11px] font-semibold text-[#7e879b]">
+          <span className="h-2 w-2 rounded-full bg-purple-500/80" />
+          <span>MythicLogs Companion</span>
+          <span className="text-[#4a5266]">•</span>
+          <span className="text-[#5e667a]">Patch 12.1.5</span>
+        </div>
 
+        <div style={noDragStyle} className="flex items-center gap-1.5">
           <button
             onClick={() => openWebUrl('https://mythiclogs.com')}
-            className="p-1.5 rounded-md text-[#8b93a7] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
+            className="px-2 py-1 rounded-md text-[11px] font-semibold text-[#8b93a7] hover:text-white hover:bg-white/[0.06] transition-colors flex items-center gap-1 cursor-pointer"
             title="Open MythicLogs.com in Web Browser"
           >
-            <ExternalLink className="h-3.5 w-3.5" />
+            <span>mythiclogs.com</span>
+            <ExternalLink className="h-3 w-3 opacity-70" />
           </button>
 
-          <div className="h-4 w-px bg-white/[0.08] mx-0.5" />
+          <div className="h-3.5 w-px bg-white/[0.08] mx-0.5" />
 
           {/* Minimalist Window Controls */}
           <div className="flex items-center">
@@ -931,32 +955,28 @@ export const DesktopAppView: React.FC = () => {
       </header>
 
       {/* ===================================================================== */}
-      {/* 3-ZONE UNIFIED BODY (#141720 across Left | Center | Right)            */}
+      {/* MODERN 2-COLUMN BODY (Slim Left Rail + Spacious Main Workspace)       */}
       {/* ===================================================================== */}
-      <div className="flex-1 flex min-h-0 overflow-hidden bg-[#141720]">
+      <div className="flex-1 flex min-h-0 overflow-hidden bg-[#090b11]">
         {/* ------------------------------------------------------------------- */}
-        {/* 1. LEFT LAUNCHER COLUMN (Single MythicLogs Logo + All 4 Nav Tabs)   */}
+        {/* 1. SLIM LEFT NAVIGATION RAIL                                        */}
         {/* ------------------------------------------------------------------- */}
-        <aside className="w-60 bg-[#141720] px-4 pb-4 pt-1 flex flex-col justify-between shrink-0">
-          {/* Single Brand Crest + Unified Navigation Stack */}
-          <div className="space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="h-12 w-12 rounded-xl bg-[#1b1f2b] border border-white/[0.09] flex items-center justify-center shadow-lg shrink-0">
-                <MythicLogsLogo size={34} showText={false} />
+        <aside className="w-56 bg-[#0e1118] border-r border-white/[0.06] px-3.5 py-4 flex flex-col justify-between shrink-0">
+          {/* Brand + Clean Navigation */}
+          <div className="space-y-5">
+            <div className="flex items-center gap-2.5 px-1">
+              <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-purple-500/20 to-[#0074e0]/20 border border-white/[0.1] flex items-center justify-center shadow-inner shrink-0">
+                <MythicLogsLogo size={24} showText={false} />
               </div>
               <div className="min-w-0">
-                <div className="text-[10px] font-bold uppercase tracking-widest text-[#3898ff]">
-                  Retail Companion
+                <div className="text-sm font-black text-white leading-tight truncate tracking-tight">
+                  Mythic<span className="text-[#68b5ff]">Logs</span>
                 </div>
-                <div className="text-base font-black text-white leading-tight truncate tracking-tight">
-                  Mythic<span className="text-[#3898ff]">Logs</span>
-                </div>
-                <div className="text-[11px] text-[#8b93a7]">Patch 12.1.5 • Midnight</div>
+                <div className="text-[10px] text-[#7e879b] font-medium">Midnight Season 2</div>
               </div>
             </div>
 
-            {/* All 4 Navigation Tabs in One Unified List */}
-            <nav className="space-y-1.5 pt-1">
+            <nav className="space-y-1">
               {sidebarNavItems.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeTab === item.id;
@@ -964,136 +984,148 @@ export const DesktopAppView: React.FC = () => {
                   <button
                     key={item.id}
                     onClick={() => setActiveTab(item.id)}
-                    className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-left transition-all cursor-pointer ${
                       isActive
-                        ? 'bg-[#1d2333] border-[#3898ff]/55 text-white shadow-sm'
-                        : 'bg-[#181c27]/75 border-white/[0.05] text-[#9aa2b5] hover:bg-[#1b202e] hover:text-white'
+                        ? 'bg-white/[0.08] text-white shadow-sm border border-white/[0.09]'
+                        : 'text-[#8b93a7] hover:bg-white/[0.04] hover:text-zinc-200 border border-transparent'
                     }`}
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Icon className={`h-4 w-4 shrink-0 ${item.accent}`} />
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold leading-tight truncate">{item.title}</div>
-                        <div className="text-[10px] text-[#7e879b] truncate">{item.subtitle}</div>
-                      </div>
-                    </div>
-                    <ChevronRight className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-[#3898ff]' : 'opacity-45'}`} />
+                    <Icon className={`h-4 w-4 shrink-0 ${isActive ? item.accent : 'text-[#6c7489]'}`} />
+                    <span className="text-xs font-bold truncate flex-1">{item.title}</span>
+                    {item.id === 'live' && isWatching && (
+                      <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                    )}
                   </button>
                 );
               })}
             </nav>
-          </div>
 
-          {/* Bottom Session Dock */}
-          <div className="space-y-3 pt-4 border-t border-white/[0.06]">
-            <div>
-              <label className="text-[10px] font-bold uppercase tracking-wider text-[#7e879b] block mb-1.5">
-                Session Mode &amp; Visibility
-              </label>
-              <div className="space-y-1.5">
-                <select
-                  value={raidMode}
-                  onChange={(e) => {
-                    const nextMode = e.target.value;
-                    setRaidMode(nextMode);
-                    getElectron()?.saveSettings?.({ selectedRaidMode: nextMode });
-                    if (
-                      nextMode.toLowerCase().includes('mythic+') &&
-                      sessionName === 'The Venomous Abyss — Mythic Progression'
-                    ) {
-                      const nextTitle = 'Midnight Season 2 — Mythic+ Keystones';
-                      setSessionName(nextTitle);
-                      setTempSessionName(nextTitle);
-                      getElectron()?.saveSettings?.({ sessionName: nextTitle });
-                    } else if (
-                      !nextMode.toLowerCase().includes('mythic+') &&
-                      sessionName === 'Midnight Season 2 — Mythic+ Keystones'
-                    ) {
-                      const nextTitle = 'The Venomous Abyss — Mythic Progression';
-                      setSessionName(nextTitle);
-                      setTempSessionName(nextTitle);
-                      getElectron()?.saveSettings?.({ sessionName: nextTitle });
-                    }
-                  }}
-                  className="w-full h-9 rounded-lg bg-[#191d28] hover:bg-[#202534] border border-white/[0.08] px-2.5 text-xs font-semibold text-white focus:outline-none focus:border-[#3898ff] cursor-pointer transition-colors"
-                >
-                  {availableRaidModes.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={visibility}
-                  onChange={(e) => {
-                    const val = e.target.value as 'public' | 'unlisted' | 'private';
-                    setVisibility(val);
-                    getElectron()?.saveSettings?.({ selectedVisibility: val });
-                  }}
-                  className="w-full h-9 rounded-lg bg-[#191d28] hover:bg-[#202534] border border-white/[0.08] px-2.5 text-xs font-semibold text-white focus:outline-none focus:border-[#3898ff] cursor-pointer transition-colors"
-                >
-                  <option value="public">Public (Ranked)</option>
-                  <option value="unlisted">Unlisted (Link Only)</option>
-                  <option value="private">Private (Guild Only)</option>
-                </select>
-              </div>
-            </div>
-
-            {/* Primary CTA */}
-            <div className="flex items-stretch gap-1 pt-0.5">
-              {activeTab === 'upload' && manualFile ? (
-                <button
-                  onClick={handleExecuteManualUpload}
-                  disabled={isUploadingManual}
-                  className="flex-1 h-11 rounded-l-lg bg-[#0074e0] hover:bg-[#148eff] active:bg-[#0062bd] disabled:opacity-50 text-white font-extrabold text-xs tracking-wide shadow-lg shadow-[#0074e0]/25 transition-all flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  {isUploadingManual ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>Uploading...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Upload className="h-4 w-4" />
-                      <span>Upload Log</span>
-                    </>
-                  )}
-                </button>
-              ) : (
-                <button
-                  onClick={handleToggleWatcher}
-                  className={`flex-1 h-11 rounded-l-lg font-extrabold text-xs tracking-wide shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer ${
-                    isWatching
-                      ? 'bg-emerald-500/15 hover:bg-rose-500/20 border border-emerald-500/35 hover:border-rose-500/40 text-emerald-300 hover:text-rose-200 shadow-black/20'
-                      : 'bg-[#0074e0] hover:bg-[#148eff] active:bg-[#0062bd] text-white shadow-[#0074e0]/25'
-                  }`}
-                >
-                  {isWatching ? (
-                    <>
-                      <Pause className="h-4 w-4" />
-                      <span>Stop Live Logging</span>
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-4 w-4 fill-current" />
-                      <span>Start Live Logging</span>
-                    </>
-                  )}
-                </button>
-              )}
-
+            <div className="pt-2 border-t border-white/[0.05] space-y-1">
               <button
-                onClick={() => setActiveTab('settings')}
-                className="w-10 h-11 rounded-r-lg bg-[#1d2333] hover:bg-[#262e42] border border-white/[0.08] text-zinc-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
-                title="Startup & System Tray Settings"
+                onClick={() => openWebUrl('https://mythiclogs.com/guild-hub')}
+                className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold text-[#8b93a7] hover:text-white hover:bg-white/[0.04] transition-colors cursor-pointer"
               >
-                <Settings className="h-4 w-4" />
+                <span>Open Guild Hub</span>
+                <ExternalLink className="h-3 w-3 opacity-60" />
+              </button>
+              <button
+                onClick={() => openWebUrl('https://mythiclogs.com/mythic-plus')}
+                className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold text-[#8b93a7] hover:text-white hover:bg-white/[0.04] transition-colors cursor-pointer"
+              >
+                <span>Mythic+ Rankings</span>
+                <ExternalLink className="h-3 w-3 opacity-60" />
               </button>
             </div>
+          </div>
 
-            <div className="text-[10px] text-[#6c7489] pt-0.5 flex items-center justify-between gap-2">
-              <span>v{updateState.currentVersion || '2.5.9'}</span>
+          {/* Bottom Battle.net Account Pill + Version */}
+          <div className="space-y-2.5 pt-3 border-t border-white/[0.06]">
+            {battleTag ? (
+              <div className="rounded-xl bg-white/[0.03] border border-white/[0.07] p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="h-7 w-7 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold text-white truncate">{battleTag}</div>
+                      <div className="text-[9px] text-emerald-400 font-semibold">Verified</div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      onClick={handleRefreshCert}
+                      disabled={isRefreshingAuth}
+                      className="p-1.5 rounded-lg text-[#8b93a7] hover:text-white hover:bg-white/[0.07] cursor-pointer"
+                      title="Refresh Armory Guild Ranks"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${isRefreshingAuth ? 'animate-spin' : ''}`} />
+                    </button>
+                    <button
+                      onClick={handleLogoutBnet}
+                      className="p-1.5 rounded-lg text-[#8b93a7] hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer"
+                      title="Sign Out"
+                    >
+                      <LogOut className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+                {authNotice && (
+                  <div
+                    className={`px-2 py-1 rounded text-[10px] leading-snug ${
+                      authNotice.type === 'ok'
+                        ? 'bg-emerald-500/10 text-emerald-300'
+                        : 'bg-rose-500/10 text-rose-300'
+                    }`}
+                  >
+                    {authNotice.text}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3 space-y-2">
+                {isPollingBnet ? (
+                  <div className="space-y-1.5">
+                    <div className="w-full h-8 rounded-lg bg-[#0074e0]/20 border border-[#3898ff]/40 text-[#68b5ff] text-[11px] font-bold flex items-center justify-center gap-1.5">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>Finish in browser…</span>
+                    </div>
+                    {bnetUserCode && (
+                      <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-center">
+                        <span className="text-[9px] uppercase font-bold text-amber-300/90 block">
+                          Link Code
+                        </span>
+                        <span className="text-sm font-black tracking-[0.2em] text-white font-mono select-all">
+                          {bnetUserCode}
+                        </span>
+                      </div>
+                    )}
+                    <button
+                      onClick={handleCancelBnetAuth}
+                      className="w-full text-[10px] text-[#8b93a7] hover:text-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    onClick={handleStartBnetAuth}
+                    className="w-full h-9 rounded-lg bg-[#0074e0] hover:bg-[#148eff] text-white text-xs font-bold shadow-md shadow-[#0074e0]/20 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>Sign in with Battle.net</span>
+                  </button>
+                )}
+
+                <button
+                  onClick={() => setShowKeyInput((v) => !v)}
+                  className="text-[10px] text-[#7e879b] hover:text-zinc-200 flex items-center gap-1 cursor-pointer"
+                >
+                  <KeyRound className="h-3 w-3 text-[#3898ff]" />
+                  <span>{showKeyInput ? 'Hide Key' : 'Paste Uploader Key'}</span>
+                </button>
+                {showKeyInput && (
+                  <div className="flex gap-1">
+                    <input
+                      type="password"
+                      value={uploaderKeyDraft}
+                      onChange={(e) => setUploaderKeyDraft(e.target.value)}
+                      placeholder="mlu...."
+                      className="flex-1 min-w-0 h-7 rounded bg-[#090b11] border border-white/[0.1] px-2 text-[10px] font-mono text-white focus:outline-none focus:border-[#3898ff] select-text"
+                    />
+                    <button
+                      onClick={handleApplyKey}
+                      className="px-2 h-7 rounded bg-[#0074e0] hover:bg-[#148eff] text-white text-[10px] font-bold cursor-pointer shrink-0"
+                    >
+                      OK
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="text-[10px] text-[#6c7489] px-1 flex items-center justify-between gap-2">
+              <span>v{updateState.currentVersion || '2.6.0'}</span>
               <button
                 onClick={updateState.status === 'downloaded' ? handleInstallUpdate : handleCheckForUpdates}
                 disabled={updateState.status === 'checking' || updateState.status === 'downloading'}
@@ -1130,9 +1162,10 @@ export const DesktopAppView: React.FC = () => {
         </aside>
 
         {/* ------------------------------------------------------------------- */}
-        {/* 2. CENTER MAIN WORKSPACE                                            */}
+        {/* 2. SPACIOUS MAIN WORKSPACE                                          */}
         {/* ------------------------------------------------------------------- */}
-        <main className="flex-1 bg-[#141720] px-3 pb-4 pt-1 overflow-y-auto flex flex-col gap-3.5 min-w-0">
+        <main className="relative flex-1 bg-[#090b11] px-6 py-5 overflow-y-auto flex flex-col gap-5 min-w-0">
+          <div className="pointer-events-none absolute top-0 left-1/4 h-56 w-96 rounded-full bg-purple-600/[0.07] blur-3xl" />
           {/* ================= AUTO-UPDATE BANNER ================= */}
           {(updateState.status === 'available' ||
             updateState.status === 'downloading' ||
@@ -1183,41 +1216,39 @@ export const DesktopAppView: React.FC = () => {
             </div>
           )}
 
-          {/* ================= TAB 1: LIVE AUTO-LOGGER ================= */}
+          {/* ================= TAB 1: LIVE LOGGING ================= */}
           {activeTab === 'live' && (
-            <>
-              {/* Clean Hero Live Session Card */}
-              <div className="rounded-2xl bg-gradient-to-br from-[#1b2030] via-[#171b27] to-[#141722] border border-white/[0.08] p-5 space-y-4 shrink-0 shadow-lg">
+            <div className="relative z-10 max-w-3xl w-full mx-auto space-y-5">
+              {/* Hero Live Session Card — Single Source of Truth (Zero Mode/Target Conflict) */}
+              <div className="rounded-2xl bg-gradient-to-b from-[#131722] to-[#0f121b] border border-white/[0.08] p-6 space-y-5 shadow-2xl">
+                {/* Top Row: Raid | Mythic+ Segmented Switcher + Quick Log Tools */}
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span
-                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold border ${
-                        isWatching
-                          ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
-                          : 'bg-white/[0.04] border-white/[0.09] text-zinc-300'
+                  <div className="inline-flex items-center p-1 rounded-xl bg-[#090b11] border border-white/[0.07]">
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchSessionKind('raid')}
+                      className={`px-4 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                        sessionKind === 'raid'
+                          ? 'bg-purple-600 text-white shadow-md shadow-purple-600/25'
+                          : 'text-[#8b93a7] hover:text-white'
                       }`}
                     >
-                      <span
-                        className={`h-2 w-2 rounded-full shrink-0 ${
-                          isWatching ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-500'
-                        }`}
-                      />
-                      <span>
-                        {isWatching
-                          ? watchMode === 'directory-wait'
-                            ? 'Waiting for /combatlog in WoW'
-                            : `Live Streaming • ${formatBytes(activeLogSize)}`
-                          : 'Standby — Ready to Stream'}
-                      </span>
-                    </span>
-
-                    <span className="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-white/[0.04] border border-white/[0.07] text-[#9aa2b5]">
-                      {raidMode.toLowerCase().includes('mythic+') ? 'Mythic+ Season 2' : 'Midnight Raids'}
-                    </span>
+                      Raid
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchSessionKind('mythic-plus')}
+                      className={`px-4 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                        sessionKind === 'mythic-plus'
+                          ? 'bg-purple-600 text-white shadow-md shadow-purple-600/25'
+                          : 'text-[#8b93a7] hover:text-white'
+                      }`}
+                    >
+                      Mythic+ Keystones
+                    </button>
                   </div>
 
-                  {/* Subtle Log Maintenance Actions */}
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1.5">
                     <button
                       onClick={handleOpenFolder}
                       className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[11px] font-semibold text-zinc-300 hover:text-white transition-colors cursor-pointer"
@@ -1245,17 +1276,77 @@ export const DesktopAppView: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Live Session Report Title */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <label className="text-[11px] font-bold text-zinc-200">
-                      Live Session Title
+                {/* Unified Controls: Upload Target + Visibility + (Raid Mode if Raid) */}
+                <div className={`grid grid-cols-1 ${sessionKind === 'raid' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-3`}>
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-[#7e879b] block">
+                      Upload Target
                     </label>
-                    <span className="text-[11px] text-[#7e879b]">
-                      Raids &amp; Mythic+ keys are published under this name
-                    </span>
+                    <select
+                      value={selectedGuildKey}
+                      onChange={(e) => handleSelectGuildKey(e.target.value)}
+                      className="w-full h-10 rounded-xl bg-[#090b11] border border-white/[0.09] hover:border-white/[0.16] px-3 text-xs font-bold text-white focus:outline-none focus:border-purple-500 cursor-pointer"
+                    >
+                      <option value="personal">Personal Log (No Guild)</option>
+                      {certifiedGuilds
+                        .filter((g) => g.canUpload)
+                        .map((g) => (
+                          <option key={g.key} value={g.key}>
+                            &lt;{g.guildName}&gt; • {g.realm}
+                          </option>
+                        ))}
+                    </select>
                   </div>
 
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-[#7e879b] block">
+                      Visibility
+                    </label>
+                    <select
+                      value={visibility}
+                      onChange={(e) => {
+                        const val = e.target.value as 'public' | 'unlisted' | 'private';
+                        setVisibility(val);
+                        getElectron()?.saveSettings?.({ selectedVisibility: val });
+                      }}
+                      className="w-full h-10 rounded-xl bg-[#090b11] border border-white/[0.09] hover:border-white/[0.16] px-3 text-xs font-bold text-white focus:outline-none focus:border-purple-500 cursor-pointer"
+                    >
+                      <option value="public">Public (Ranked)</option>
+                      <option value="unlisted">Unlisted (Link Only)</option>
+                      <option value="private">Private (Guild / Owner)</option>
+                    </select>
+                  </div>
+
+                  {sessionKind === 'raid' && (
+                    <div className="space-y-1.5">
+                      <label className="text-[10px] font-bold uppercase tracking-wider text-[#7e879b] block">
+                        Raid Mode
+                      </label>
+                      <select
+                        value={raidMode}
+                        onChange={(e) => {
+                          setRaidMode(e.target.value);
+                          getElectron()?.saveSettings?.({ selectedRaidMode: e.target.value });
+                        }}
+                        className="w-full h-10 rounded-xl bg-[#090b11] border border-white/[0.09] hover:border-white/[0.16] px-3 text-xs font-bold text-white focus:outline-none focus:border-purple-500 cursor-pointer"
+                      >
+                        {availableRaidModes
+                          .filter((m) => !m.toLowerCase().includes('mythic+'))
+                          .map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+
+                {/* Live Session Title */}
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-bold uppercase tracking-wider text-[#7e879b] block">
+                    Report Title
+                  </label>
                   <div className="flex items-center gap-2">
                     <div className="relative flex-1">
                       <input
@@ -1277,16 +1368,19 @@ export const DesktopAppView: React.FC = () => {
                             e.currentTarget.blur();
                           }
                         }}
-                        placeholder="e.g. Midnight Season 2 — Mythic+ Keystones or Raid Night"
-                        className="w-full h-10 rounded-xl bg-[#0f121a] border border-white/[0.09] hover:border-white/[0.16] focus:border-[#3898ff] pl-3.5 pr-9 text-xs font-bold text-white focus:outline-none transition-colors select-text"
+                        placeholder={
+                          sessionKind === 'mythic-plus'
+                            ? 'e.g. Midnight Season 2 — Mythic+ Keystones'
+                            : 'e.g. The Venomous Abyss — Mythic Progression'
+                        }
+                        className="w-full h-10 rounded-xl bg-[#090b11] border border-white/[0.09] hover:border-white/[0.16] focus:border-purple-500 pl-3.5 pr-9 text-xs font-bold text-white focus:outline-none transition-colors select-text"
                       />
-                      <FileEdit className="h-3.5 w-3.5 text-[#6c7489] pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" />
+                      <FileEdit className="h-3.5 w-3.5 text-[#5e667a] pointer-events-none absolute right-3 top-1/2 -translate-y-1/2" />
                     </div>
-
                     {(isEditingSession || tempSessionName.trim() !== sessionName) && (
                       <button
                         onClick={handleSaveSessionName}
-                        className="px-4 h-10 rounded-xl bg-[#0074e0] hover:bg-[#148eff] text-white text-xs font-bold transition-colors cursor-pointer shrink-0"
+                        className="px-4 h-10 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold transition-colors cursor-pointer shrink-0"
                       >
                         Save
                       </button>
@@ -1294,57 +1388,150 @@ export const DesktopAppView: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Compact Inline Session Summary Bar (replaces 4 heavy stat boxes) */}
-                <div className="pt-3 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-3 text-xs">
-                  <div className="flex items-center gap-4">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[#7e879b]">Pulls</span>
-                      <span className="font-extrabold text-white">{pullsCount}</span>
+                {/* Hero Action Bar: Single Status + Inline Counters + Prominent Start/Stop CTA */}
+                <div className="pt-4 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                          isWatching
+                            ? 'bg-emerald-400 animate-pulse shadow-[0_0_8px_rgba(52,211,153,0.7)]'
+                            : 'bg-zinc-600'
+                        }`}
+                      />
+                      <span className="text-xs font-bold text-white">
+                        {isWatching
+                          ? watchMode === 'directory-wait'
+                            ? 'Waiting for /combatlog in WoW…'
+                            : `Live Streaming • ${formatBytes(activeLogSize)}`
+                          : 'Standby'}
+                      </span>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[#7e879b]">Kills</span>
-                      <span className="font-extrabold text-emerald-400">{killsCount}</span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[#7e879b]">Wipes</span>
-                      <span className="font-extrabold text-rose-400">{wipesCount}</span>
+                    <div className="flex items-center gap-3 text-[11px] text-[#7e879b]">
+                      <span>
+                        Pulls: <strong className="text-zinc-200">{pullsCount}</strong>
+                      </span>
+                      <span>
+                        Kills: <strong className="text-emerald-400">{killsCount}</strong>
+                      </span>
+                      <span>
+                        Wipes: <strong className="text-rose-400">{wipesCount}</strong>
+                      </span>
+                      {activeCertifiedGuild && (
+                        <>
+                          <span>•</span>
+                          <span className="text-emerald-300/90 font-semibold">
+                            {activeCertifiedGuild.characterName} ({activeCertifiedGuild.rankName})
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 text-[11px] text-[#8b93a7]">
-                    <span>Target:</span>
-                    <span className="font-bold text-[#68b5ff]">
-                      {activeCertifiedGuild ? `<${activeCertifiedGuild.guildName}>` : 'Personal Log'}
-                    </span>
-                    <span>•</span>
-                    <span className="capitalize text-zinc-300 font-semibold">{visibility}</span>
-                  </div>
+
+                  <button
+                    onClick={handleToggleWatcher}
+                    className={`h-11 px-6 rounded-xl font-extrabold text-xs tracking-wide shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                      isWatching
+                        ? 'bg-emerald-500/15 hover:bg-rose-500/20 border border-emerald-500/40 hover:border-rose-500/40 text-emerald-300 hover:text-rose-200'
+                        : 'bg-gradient-to-r from-purple-600 to-[#0074e0] hover:from-purple-500 hover:to-[#148eff] text-white shadow-purple-600/25'
+                    }`}
+                  >
+                    {isWatching ? (
+                      <>
+                        <Pause className="h-4 w-4" />
+                        <span>Stop Live Logging</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-4 w-4 fill-current" />
+                        <span>Start Live Logging</span>
+                      </>
+                    )}
+                  </button>
                 </div>
               </div>
 
-              {/* Clean Activity Log */}
-              <div className="rounded-2xl bg-[#0f121a] border border-white/[0.06] p-4 flex flex-col flex-1 min-h-[240px]">
-                <div className="flex items-center justify-between pb-2.5 border-b border-white/[0.05] shrink-0">
-                  <div className="flex items-center gap-2">
-                    <Terminal className="h-3.5 w-3.5 text-[#3898ff]" />
-                    <span className="text-xs font-bold text-zinc-200 tracking-wide">
-                      Activity Log
-                    </span>
-                  </div>
-                  <button
-                    onClick={() => setLogs([])}
-                    className="text-[11px] text-[#7e879b] hover:text-zinc-200 transition-colors cursor-pointer"
-                  >
-                    Clear
-                  </button>
+              {/* Recent Activity Cards */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#7e879b]">
+                    Recent Activity ({activityFeed.length})
+                  </span>
+                  {activityFeed.length > 0 && (
+                    <button
+                      onClick={() => {
+                        setActivityFeed([]);
+                        getElectron()?.clearRecentUploads?.();
+                      }}
+                      className="text-[11px] text-[#7e879b] hover:text-zinc-200 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
                 </div>
 
-                <div className="flex-1 overflow-y-auto font-mono text-[11px] space-y-1.5 pt-3 pr-1 select-text">
-                  {logs.length === 0 ? (
-                    <p className="text-[#6c7489]">
-                      Enable /combatlog in WoW (Raids or Mythic+), then click Start Live Logging to begin streaming.
-                    </p>
-                  ) : (
-                    logs.map((item) => (
+                {activityFeed.length === 0 ? (
+                  <div className="rounded-2xl bg-[#0e1118] border border-dashed border-white/[0.07] p-6 text-center text-xs text-[#7e879b]">
+                    Your live pulls, completed Mythic+ keys, and manual uploads will appear here.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {activityFeed.slice(0, 6).map((act) => (
+                      <div
+                        key={act.id}
+                        className="flex items-center gap-3 px-3.5 py-2.5 rounded-xl bg-[#0e1118] hover:bg-[#141824] border border-white/[0.06] transition-colors"
+                      >
+                        <span
+                          className={`h-2 w-2 rounded-full shrink-0 ${
+                            act.status === 'kill'
+                              ? 'bg-emerald-400'
+                              : act.status === 'wipe'
+                              ? 'bg-rose-400'
+                              : 'bg-[#3898ff]'
+                          }`}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-bold text-zinc-100 truncate">{act.title}</div>
+                          <div className="text-[10px] text-[#7e879b] truncate">{act.subtitle}</div>
+                        </div>
+                        <span className="text-[10px] font-mono text-[#5e667a] shrink-0">{act.time}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Collapsible Activity Console (Calm by default) */}
+              <div className="rounded-2xl bg-[#0e1118] border border-white/[0.06] overflow-hidden">
+                <div className="px-4 py-2.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Terminal className="h-3.5 w-3.5 text-[#3898ff] shrink-0" />
+                    <span className="text-[11px] font-mono text-[#9aa2b5] truncate">
+                      {logs[logs.length - 1]?.text || 'Ready — enable /combatlog in WoW to stream.'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {showConsole && logs.length > 0 && (
+                      <button
+                        onClick={() => setLogs([])}
+                        className="text-[11px] text-[#7e879b] hover:text-zinc-200 cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setShowConsole((v) => !v)}
+                      className="px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-[11px] font-semibold text-zinc-300 cursor-pointer transition-colors"
+                    >
+                      {showConsole ? 'Hide Log' : 'Show Log'}
+                    </button>
+                  </div>
+                </div>
+
+                {showConsole && (
+                  <div className="border-t border-white/[0.05] px-4 py-3 max-h-52 overflow-y-auto font-mono text-[11px] space-y-1.5 select-text">
+                    {logs.map((item) => (
                       <div key={item.id} className="flex items-start gap-2.5 leading-relaxed">
                         <span className="text-[#5e667a] shrink-0 select-none">{item.time}</span>
                         <span
@@ -1365,11 +1552,11 @@ export const DesktopAppView: React.FC = () => {
                           {item.text}
                         </span>
                       </div>
-                    ))
-                  )}
-                </div>
+                    ))}
+                  </div>
+                )}
               </div>
-            </>
+            </div>
           )}
 
           {/* ================= TAB 2: MANUAL UPLOAD ================= */}
@@ -1857,247 +2044,6 @@ export const DesktopAppView: React.FC = () => {
             </div>
           )}
         </main>
-
-        {/* ------------------------------------------------------------------- */}
-        {/* 3. RIGHT SIDEBAR (Battle.net Guild Certification & Activity Panel)  */}
-        {/* ------------------------------------------------------------------- */}
-        <aside className="w-68 bg-[#141720] px-4 pb-4 pt-1 flex flex-col justify-between shrink-0">
-          <div className="space-y-4 min-h-0 flex-1 flex flex-col">
-            {/* Battle.net Guild Certification Card */}
-            <div className="rounded-xl bg-[#1b1f2b] border border-white/[0.07] p-3.5 space-y-2.5 shrink-0">
-              {battleTag ? (
-                <>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <div className="h-8 w-8 rounded-lg bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-400 shrink-0">
-                        <ShieldCheck className="h-4 w-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-extrabold text-white truncate">{battleTag}</div>
-                        <div className="text-[10px] text-emerald-400 font-semibold">
-                          Battle.net Certified
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        onClick={handleRefreshCert}
-                        disabled={isRefreshingAuth}
-                        className="p-1.5 rounded text-[#8b93a7] hover:text-white hover:bg-white/[0.06] cursor-pointer"
-                        title="Refresh Armory Guild Ranks & Permissions"
-                      >
-                        <RefreshCw className={`h-3.5 w-3.5 ${isRefreshingAuth ? 'animate-spin' : ''}`} />
-                      </button>
-                      <button
-                        onClick={handleLogoutBnet}
-                        className="p-1.5 rounded text-[#8b93a7] hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer"
-                        title="Sign Out of Battle.net"
-                      >
-                        <LogOut className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Verified Guild Selector */}
-                  <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
-                    <label className="text-[10px] font-bold uppercase tracking-wider text-[#8b93a7] block">
-                      Certified Upload Target
-                    </label>
-                    <select
-                      value={selectedGuildKey}
-                      onChange={(e) => handleSelectGuildKey(e.target.value)}
-                      className="w-full h-8 rounded-md bg-[#12151e] border border-white/[0.1] px-2 text-xs font-bold text-white focus:outline-none focus:border-[#3898ff] cursor-pointer"
-                    >
-                      {certifiedGuilds
-                        .filter((g) => g.canUpload)
-                        .map((g) => (
-                          <option key={g.key} value={g.key}>
-                            &lt;{g.guildName}&gt; • {g.realm} ({g.region})
-                          </option>
-                        ))}
-                      <option value="personal">Personal Log (No Guild)</option>
-                    </select>
-
-                    {activeCertifiedGuild ? (
-                      <div className="px-2.5 py-1.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-[10px] text-emerald-200 leading-snug">
-                        <span className="font-bold text-white">{activeCertifiedGuild.characterName}</span> •{' '}
-                        <span>{activeCertifiedGuild.rankName}</span> (Rank {activeCertifiedGuild.rankIndex})
-                      </div>
-                    ) : (
-                      <div className="px-2.5 py-1.5 rounded-md bg-white/[0.03] border border-white/[0.06] text-[10px] text-[#8b93a7]">
-                        Uploading to your personal profile only.
-                      </div>
-                    )}
-
-                    {blockedGuilds.length > 0 && (
-                      <div className="text-[10px] text-amber-300/90 leading-snug pt-0.5">
-                        {blockedGuilds.map((bg) => (
-                          <div key={bg.key} className="truncate" title={`Rank ${bg.rankIndex} (${bg.rankName}) lacks Upload Logs permission`}>
-                            &lt;{bg.guildName}&gt;: {bg.rankName} (no upload perm)
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <ShieldAlert className="h-4 w-4 text-amber-400 shrink-0" />
-                      <span className="text-xs font-extrabold text-white">Guild Certification</span>
-                    </div>
-                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[9px] font-bold uppercase text-amber-300">
-                      Required
-                    </span>
-                  </div>
-
-                  <p className="text-[11px] text-[#8b93a7] leading-relaxed">
-                    Sign in with Battle.net to verify your character&apos;s Armory guild membership and rank upload permissions.
-                  </p>
-
-                  {isPollingBnet ? (
-                    <div className="space-y-1.5">
-                      <div className="w-full h-9 rounded-md bg-[#0074e0]/20 border border-[#3898ff]/40 text-[#68b5ff] text-xs font-bold flex items-center justify-center gap-2">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>Complete login in browser...</span>
-                      </div>
-                      {bnetUserCode && (
-                        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-center space-y-0.5">
-                          <span className="text-[10px] uppercase tracking-wider font-bold text-amber-300/90 block">
-                            Type this code on mythiclogs.com
-                          </span>
-                          <span className="text-base font-black tracking-[0.22em] text-white font-mono select-all block">
-                            {bnetUserCode}
-                          </span>
-                        </div>
-                      )}
-                      <button
-                        onClick={handleCancelBnetAuth}
-                        className="w-full text-[11px] text-[#8b93a7] hover:text-white py-0.5 cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      onClick={handleStartBnetAuth}
-                      className="w-full h-9 rounded-md bg-[#0074e0] hover:bg-[#148eff] text-white text-xs font-extrabold shadow-md shadow-[#0074e0]/20 transition-colors flex items-center justify-center gap-2 cursor-pointer"
-                    >
-                      <ShieldCheck className="h-4 w-4" />
-                      <span>Sign in with Battle.net</span>
-                    </button>
-                  )}
-
-                  <div className="pt-1 border-t border-white/[0.06]">
-                    <button
-                      onClick={() => setShowKeyInput((v) => !v)}
-                      className="text-[10px] text-[#8b93a7] hover:text-zinc-200 flex items-center gap-1 cursor-pointer"
-                    >
-                      <KeyRound className="h-3 w-3 text-[#3898ff]" />
-                      <span>{showKeyInput ? 'Hide Uploader Key' : 'Or paste Certified Uploader Key'}</span>
-                    </button>
-
-                    {showKeyInput && (
-                      <div className="mt-1.5 flex gap-1.5">
-                        <input
-                          type="password"
-                          value={uploaderKeyDraft}
-                          onChange={(e) => setUploaderKeyDraft(e.target.value)}
-                          placeholder="mlu...."
-                          className="flex-1 min-w-0 h-7 rounded bg-[#11141d] border border-white/[0.1] px-2 text-[11px] font-mono text-white focus:outline-none focus:border-[#3898ff] select-text"
-                        />
-                        <button
-                          onClick={handleApplyKey}
-                          className="px-2.5 h-7 rounded bg-[#0074e0] hover:bg-[#148eff] text-white text-[11px] font-bold cursor-pointer shrink-0"
-                        >
-                          Verify
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </>
-              )}
-
-              {authNotice && (
-                <div
-                  className={`px-2.5 py-1.5 rounded text-[10px] leading-snug ${
-                    authNotice.type === 'ok'
-                      ? 'bg-emerald-500/10 border border-emerald-500/25 text-emerald-300'
-                      : 'bg-rose-500/10 border border-rose-500/25 text-rose-300'
-                  }`}
-                >
-                  {authNotice.text}
-                </div>
-              )}
-            </div>
-
-            {/* Recent Uploads & Pulls Feed */}
-            <div className="flex-1 flex flex-col min-h-0">
-              <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[#8b93a7] pb-2">
-                <span>Recent Activity ({activityFeed.length})</span>
-                {activityFeed.length > 0 && (
-                  <button
-                    onClick={() => {
-                      setActivityFeed([]);
-                      getElectron()?.clearRecentUploads?.();
-                    }}
-                    className="text-[10px] font-semibold normal-case text-[#7e879b] hover:text-zinc-200 cursor-pointer"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-
-              <div className="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
-                {activityFeed.length === 0 ? (
-                  <div className="rounded-lg bg-[#1b1f2b]/70 border border-white/[0.05] p-3.5 text-center space-y-1">
-                    <ShieldCheck className="h-4 w-4 text-[#6c7489] mx-auto" />
-                    <div className="text-[11px] font-semibold text-zinc-300">No Pulls Yet</div>
-                    <p className="text-[10px] text-[#7e879b] leading-relaxed">
-                      Live boss encounters and manual log uploads appear here.
-                    </p>
-                  </div>
-                ) : (
-                  activityFeed.map((act) => (
-                    <div
-                      key={act.id}
-                      className="flex items-center gap-2.5 px-2.5 py-2 rounded-lg bg-[#1b1f2b] hover:bg-[#202534] border border-white/[0.05] transition-colors"
-                    >
-                      <span
-                        className={`h-2 w-2 rounded-full shrink-0 ${
-                          act.status === 'kill'
-                            ? 'bg-emerald-400'
-                            : act.status === 'wipe'
-                            ? 'bg-rose-400'
-                            : 'bg-[#3898ff]'
-                        }`}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-bold text-zinc-100 truncate">{act.title}</div>
-                        <div className="text-[10px] text-[#7e879b] truncate">{act.subtitle}</div>
-                      </div>
-                      <span className="text-[10px] font-mono text-[#5e667a] shrink-0">{act.time}</span>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Bottom Docked Guild Hub Button */}
-          <div className="pt-3 border-t border-white/[0.06] shrink-0">
-            <button
-              onClick={() => openWebUrl('https://mythiclogs.com/guild-hub')}
-              className="w-full h-9 rounded-md bg-[#1b1f2b] hover:bg-[#232938] border border-white/[0.08] text-xs font-bold text-zinc-200 hover:text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
-            >
-              <CheckCircle2 className="h-3.5 w-3.5 text-[#3898ff]" />
-              <span>Open Guild Hub</span>
-              <ExternalLink className="h-3 w-3 opacity-60" />
-            </button>
-          </div>
-        </aside>
       </div>
     </div>
   );
