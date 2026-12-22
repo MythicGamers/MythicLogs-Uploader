@@ -282,12 +282,7 @@ export function createCombatLogParser(options = {}) {
       ev === 'SPELL_PERIODIC_DAMAGE' ||
       ev === 'RANGE_DAMAGE' ||
       ev === 'SWING_DAMAGE' ||
-      ev === 'DAMAGE_SPLIT' ||
-      ev === 'SWING_DAMAGE_LANDED' ||
-      ev === 'SPELL_DAMAGE_SUPPORT' ||
-      ev === 'SPELL_PERIODIC_DAMAGE_SUPPORT' ||
-      ev === 'RANGE_DAMAGE_SUPPORT' ||
-      ev === 'SWING_DAMAGE_LANDED_SUPPORT'
+      ev === 'DAMAGE_SPLIT'
     ) {
       const isSwing = ev.startsWith('SWING_');
       const ai = isSwing ? 28 : 31;
@@ -2036,8 +2031,14 @@ export function createCombatLogParser(options = {}) {
     const replay = buildReplay(durationMs, nameOf);
     const resourcesData = buildResources(replay, durationMs, nameOf, activeList);
 
+    const stableStartMs = Number.isFinite(pull.startClock) ? Math.round(pull.startClock) : 0;
+    const stablePullId =
+      stableStartMs > 0
+        ? `pull-${pull.encounterId || 0}-${stableStartMs}`
+        : `pull-${pull.index}`;
+
     const builtPull = {
-      id: `pull-${pull.index}`,
+      id: stablePullId,
       pullNumber: pull.index,
       encounterId: pull.encounterId,
       bossName: pull.bossName,

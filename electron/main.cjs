@@ -687,64 +687,69 @@ function createWindow() {
 // C4 / R5-A: Single shared safe-install guard used by both the in-app button and the system tray menu.
 // Never interrupts an active boss pull or in-flight live upload.
 async function performSafeUpdateInstall({ fromTray = false } = {}) {
-  if (!autoUpdater || !app.isPackaged) {
-    return { ok: false, error: 'Updater not active.' };
-  }
-  if (updateState.status !== 'downloaded') {
-    return { ok: false, error: 'No downloaded update is ready to install yet.' };
-  }
-  if ((activeWatcher || activeDirWatcher || livePollTimer) && (isEncounterInProgress || isUploadingLive)) {
-    const msg = 'Update paused — finish the current boss pull so your live combat log is not interrupted.';
-    mainWindow?.webContents.send('combat:event', { type: 'warn', text: msg });
-    if (fromTray && Notification.isSupported()) {
-      new Notification({
-        title: 'MythicLogs — Update Paused',
-        body: "A boss pull or upload is currently in progress. Finish the pull first so your live log isn't interrupted, then click Restart & Install.",
-      }).show();
+  try {
+    if (!autoUpdater || !app.isPackaged) {
+      return { ok: false, error: 'Updater not active.' };
     }
-    return { ok: false, error: 'Finish the current pull and upload before installing the update.' };
-  }
-  // Wait briefly for any queued upload chain to settle (max 5s)
-  await Promise.race([liveUploadChain.catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
-  const cachedInstallerPath =
-    autoUpdater?.downloadedUpdateHelper?.file ||
-    autoUpdater?.installerPath ||
-    null;
-
-  isQuitting = true;
-  stopBnetPolling();
-  stopWatcher();
-  if (tray) {
-    try { tray.destroy(); } catch {}
-    tray = null;
-  }
-
-  // On Windows, unsigned NSIS installers in Program Files can be silently blocked by spawn/elevate.exe.
-  // Launching the downloaded NSIS installer directly via shell.openPath uses native ShellExecuteW (clean UAC)
-  // and falls back to autoUpdater.quitAndInstall if no cached path is exposed.
-  setImmediate(async () => {
-    app.removeAllListeners('window-all-closed');
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.removeAllListeners('close');
-      mainWindow.close();
+    if (updateState.status !== 'downloaded') {
+      return { ok: false, error: 'No downloaded update is ready to install yet.' };
     }
-    if (process.platform === 'win32' && cachedInstallerPath && fs.existsSync(cachedInstallerPath)) {
+    if ((activeWatcher || dirWatcher || livePollTimer) && (isEncounterInProgress || isUploadingLive)) {
+      const msg = 'Update paused — finish the current boss pull so your live combat log is not interrupted.';
+      mainWindow?.webContents.send('combat:event', { type: 'warn', text: msg });
+      if (fromTray && Notification.isSupported()) {
+        new Notification({
+          title: 'MythicLogs — Update Paused',
+          body: "A boss pull or upload is currently in progress. Finish the pull first so your live log isn't interrupted, then click Restart & Install.",
+        }).show();
+      }
+      return { ok: false, error: 'Finish the current pull and upload before installing the update.' };
+    }
+    // Wait briefly for any queued upload chain to settle (max 5s)
+    await Promise.race([liveUploadChain.catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+    const cachedInstallerPath =
+      autoUpdater?.downloadedUpdateHelper?.file ||
+      autoUpdater?.installerPath ||
+      null;
+
+    isQuitting = true;
+    stopBnetPolling();
+    stopWatcher();
+    if (tray) {
+      try { tray.destroy(); } catch {}
+      tray = null;
+    }
+
+    // On Windows, unsigned NSIS installers in Program Files can be silently blocked by spawn/elevate.exe.
+    // Launching the downloaded NSIS installer directly via shell.openPath uses native ShellExecuteW (clean UAC)
+    // and falls back to autoUpdater.quitAndInstall if no cached path is exposed.
+    setImmediate(async () => {
+      app.removeAllListeners('window-all-closed');
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.removeAllListeners('close');
+        mainWindow.close();
+      }
+      if (process.platform === 'win32' && cachedInstallerPath && fs.existsSync(cachedInstallerPath)) {
+        try {
+          const openErr = await shell.openPath(cachedInstallerPath);
+          if (!openErr) {
+            app.exit(0);
+            return;
+          }
+        } catch {}
+      }
       try {
-        const openErr = await shell.openPath(cachedInstallerPath);
-        if (!openErr) {
-          app.exit(0);
-          return;
-        }
-      } catch {}
-    }
-    try {
-      autoUpdater.quitAndInstall(false, true);
-    } catch (err) {
-      console.error('quitAndInstall failed:', err);
-      app.quit();
-    }
-  });
-  return { ok: true };
+        autoUpdater.quitAndInstall(false, true);
+      } catch (err) {
+        console.error('quitAndInstall failed:', err);
+        app.quit();
+      }
+    });
+    return { ok: true };
+  } catch (err) {
+    console.error('performSafeUpdateInstall failed:', err);
+    return { ok: false, error: err?.message || 'Failed to launch update installer.' };
+  }
 }
 
 function createTray() {
@@ -1069,20 +1074,22 @@ async function initLiveParser(filePath, primeBytes) {
   }
 }
 
-// R4: Client generates live reportId once per session so retries never split a raid night into duplicate reports
-function getOrCreateLiveReportId(filePath, sessionName, targetGuild) {
+// R4: Client generates live reportId once per session (and starts a new report whenever visibility changes)
+function getOrCreateLiveReportId(filePath, sessionName, targetGuild, visibility = 'public') {
   const saved = appSettings.liveReport;
+  const safeVis = String(visibility || 'public').toLowerCase();
   if (
     saved &&
     saved.id &&
     saved.filePath === filePath &&
     saved.sessionName === sessionName &&
-    saved.guild === targetGuild
+    saved.guild === targetGuild &&
+    saved.visibility === safeVis
   ) {
     return saved.id;
   }
   const newId = `ml-${crypto.randomBytes(6).toString('hex')}`;
-  appSettings.liveReport = { id: newId, filePath, sessionName, guild: targetGuild };
+  appSettings.liveReport = { id: newId, filePath, sessionName, guild: targetGuild, visibility: safeVis };
   saveSettings(appSettings);
   return newId;
 }
@@ -1243,7 +1250,12 @@ function queueLivePull(pull, filePath) {
         if (!pl.realm) pl.realm = targetRealm || '';
       });
       const effectiveTitle = String(currentSessionName || '').trim() || resolveAutoSessionTitle(pull);
-      const reportId = getOrCreateLiveReportId(filePath, effectiveTitle, targetGuild);
+      const reportId = getOrCreateLiveReportId(
+        filePath,
+        effectiveTitle,
+        targetGuild,
+        appSettings.selectedVisibility
+      );
       const logDate = ((liveParser && liveParser.logDate) || new Date()).toLocaleDateString('en-US', {
         month: 'short',
         day: 'numeric',
