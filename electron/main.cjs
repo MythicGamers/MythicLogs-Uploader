@@ -449,6 +449,7 @@ async function verifyUploadWithServer(uploadMeta) {
         Authorization: `Bearer ${appSettings.uploaderToken}`,
       },
       body: JSON.stringify(uploadMeta),
+      signal: AbortSignal.timeout(30_000),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.success || !data.report?.id) {
@@ -461,6 +462,8 @@ async function verifyUploadWithServer(uploadMeta) {
       success: true,
       certifiedIdentity: data.certifiedIdentity || appSettings.battleTag,
       serverReport: data.report,
+      acceptedPullsCount: typeof data.acceptedPullsCount === 'number' ? data.acceptedPullsCount : data.report.pullsCount,
+      omittedPullsCount: typeof data.omittedPullsCount === 'number' ? data.omittedPullsCount : 0,
     };
   } catch (err) {
     // #7: Never fake "Upload complete" when offline — report explicit network failure
@@ -1105,6 +1108,7 @@ async function sendLivePullItem(item) {
     const res = await fetch(`${SITE_BASE_URL}/api/desktop/upload`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${appSettings.uploaderToken}` },
+      signal: AbortSignal.timeout(30_000),
       body: JSON.stringify({
         reportId,
         reportTitle: sessionName,
@@ -1208,11 +1212,22 @@ function autoSwitchLiveMode(kind, label = '') {
     });
   } else {
     const guilds = Array.isArray(appSettings.certifiedGuilds) ? appSettings.certifiedGuilds : [];
+    const currentKey = String(appSettings.selectedGuildKey || '').trim();
+    const explicitGuild = guilds.find((g) => g && g.canUpload && g.key === currentKey);
+    const hasExplicitChoice = currentKey === 'personal' || Boolean(explicitGuild);
     const firstGuild = guilds.find((g) => g && g.canUpload);
-    const nextGuildKey = firstGuild ? firstGuild.key : appSettings.selectedGuildKey || 'personal';
+    const resolvedGuild = hasExplicitChoice ? explicitGuild || null : firstGuild || null;
+    const nextGuildKey = hasExplicitChoice
+      ? currentKey
+      : firstGuild
+        ? firstGuild.key
+        : 'personal';
+    const currentModeIsMplus = String(appSettings.selectedRaidMode || '').toLowerCase().includes('mythic+');
     const nextMode =
-      (firstGuild && Array.isArray(firstGuild.raidModes) && firstGuild.raidModes.find((m) => !String(m).toLowerCase().includes('mythic+'))) ||
-      'Primary Progression (Mythic)';
+      !currentModeIsMplus && appSettings.selectedRaidMode
+        ? appSettings.selectedRaidMode
+        : (resolvedGuild && Array.isArray(resolvedGuild.raidModes) && resolvedGuild.raidModes.find((m) => !String(m).toLowerCase().includes('mythic+'))) ||
+          'Primary Progression (Mythic)';
     const changed = appSettings.selectedRaidMode !== nextMode || appSettings.selectedGuildKey !== nextGuildKey;
     appSettings.selectedRaidMode = nextMode;
     appSettings.selectedGuildKey = nextGuildKey;
@@ -1225,7 +1240,7 @@ function autoSwitchLiveMode(kind, label = '') {
     });
     mainWindow?.webContents.send('combat:event', {
       type: 'info',
-      text: `Auto-switched to Raid mode${firstGuild ? ` (<${firstGuild.guildName}>)` : ''}${label ? ` — ${label}` : ''}.`,
+      text: `Auto-switched to Raid mode${resolvedGuild ? ` (<${resolvedGuild.guildName}>)` : ' (Personal Log)'}${label ? ` — ${label}` : ''}.`,
     });
   }
 }
@@ -1330,26 +1345,42 @@ function readNewLines(filePath) {
     if (!liveReady) return;
     const stats = fs.statSync(filePath);
     if (stats.size < currentFileOffset) {
-      currentFileOffset = 0;
+      // Log was truncated/rotated; seek to new end instead of re-reading and re-uploading old pulls.
+      currentFileOffset = stats.size;
       liveRemainder = '';
+      return;
     }
 
     if (stats.size > currentFileOffset) {
-      const bytesToRead = stats.size - currentFileOffset;
-      const buffer = Buffer.alloc(bytesToRead);
+      const CHUNK_SIZE = 2 * 1024 * 1024;
       const fd = fs.openSync(filePath, 'r');
-      fs.readSync(fd, buffer, 0, bytesToRead, currentFileOffset);
-      fs.closeSync(fd);
-
-      currentFileOffset = stats.size;
-      // Keep an unfinished last line (and any split multi-byte character) for the next read.
-      const chunk = liveRemainder + (liveDecoder ? liveDecoder.write(buffer) : buffer.toString('utf8'));
-      const lines = chunk.split('\n');
-      liveRemainder = lines.pop() || '';
+      const lines = [];
+      try {
+        while (currentFileOffset < stats.size) {
+          const toRead = Math.min(CHUNK_SIZE, stats.size - currentFileOffset);
+          const buffer = Buffer.allocUnsafe(toRead);
+          const bytesRead = fs.readSync(fd, buffer, 0, toRead, currentFileOffset);
+          if (bytesRead <= 0) break;
+          currentFileOffset += bytesRead;
+          const slice = bytesRead === toRead ? buffer : buffer.subarray(0, bytesRead);
+          const chunk = liveRemainder + (liveDecoder ? liveDecoder.write(slice) : slice.toString('utf8'));
+          const partLines = chunk.split('\n');
+          liveRemainder = partLines.pop() || '';
+          for (const l of partLines) lines.push(l);
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
 
       for (const line of lines) {
         if (!line.trim()) continue;
-        if (liveParser) liveParser.processLine(line);
+        if (liveParser) {
+          try {
+            liveParser.processLine(line);
+          } catch (lineErr) {
+            console.warn('[liveParser] skipped malformed combat log line:', lineErr?.message || lineErr);
+          }
+        }
 
         if (line.includes('CHALLENGE_MODE_START,')) {
           const spaceIdx = line.indexOf('  ');
@@ -1628,11 +1659,23 @@ async function parseCombatLogToReport(filePath, selectedIds, meta) {
     stream.on('data', (chunk) => {
       const lines = (remainder + chunk).split('\n');
       remainder = lines.pop() || '';
-      for (let i = 0; i < lines.length; i++) parser.processLine(lines[i]);
+      for (let i = 0; i < lines.length; i++) {
+        try {
+          parser.processLine(lines[i]);
+        } catch {
+          // Skip malformed line so the rest of the chunk still parses cleanly
+        }
+      }
     });
 
     stream.on('end', () => {
-      if (remainder) parser.processLine(remainder);
+      if (remainder) {
+        try {
+          parser.processLine(remainder);
+        } catch {
+          // ignore malformed trailing line
+        }
+      }
       const result = parser.finish();
       const pulls = result.pulls;
       const mappedRaid = pulls.map((p) => resolveRaidZoneFromBoss(p.bossName)).find(Boolean) || '';
@@ -1707,6 +1750,7 @@ ipcMain.handle('auth:start-bnet', async () => {
     const res = await fetch(`${SITE_BASE_URL}/api/desktop/auth/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(15_000),
     });
     const data = await readSafeJson(res);
     if (!res.ok || !data) {
@@ -2036,6 +2080,14 @@ ipcMain.handle('app:upload-log-file', async (_event, payload) => {
       return { success: false, error: 'No valid boss pulls were parsed from the selected encounters.' };
     }
 
+    const MAX_REPORT_PULLS = 250;
+    if (parsedReport.pulls.length > MAX_REPORT_PULLS) {
+      mainWindow?.webContents.send('combat:event', {
+        type: 'warning',
+        text: `Report has ${parsedReport.pulls.length} fights; server limit is ${MAX_REPORT_PULLS} per report (${parsedReport.pulls.length - MAX_REPORT_PULLS} will be omitted).`,
+      });
+    }
+
     mainWindow?.webContents.send('upload:progress', { percent: 75, stage: 'Verifying Battle.net guild certification & publishing...' });
 
     const verifyRes = await verifyUploadWithServer({
@@ -2059,6 +2111,14 @@ ipcMain.handle('app:upload-log-file', async (_event, payload) => {
     await new Promise((r) => setTimeout(r, 150));
 
     const confirmedId = verifyRes.serverReport.id;
+    const acceptedPullsCount =
+      typeof verifyRes.acceptedPullsCount === 'number'
+        ? verifyRes.acceptedPullsCount
+        : verifyRes.serverReport.pullsCount ?? parsedReport.pulls.length;
+    const omittedPullsCount =
+      typeof verifyRes.omittedPullsCount === 'number'
+        ? verifyRes.omittedPullsCount
+        : Math.max(0, parsedReport.pulls.length - acceptedPullsCount);
     const record = {
       id: confirmedId,
       title,
@@ -2067,8 +2127,9 @@ ipcMain.handle('app:upload-log-file', async (_event, payload) => {
       certifiedIdentity: verifyRes.certifiedIdentity || '',
       raidMode,
       visibility,
-      pullsCount: parsedReport.pulls.length,
-      killsCount: killsInSelection,
+      pullsCount: acceptedPullsCount,
+      omittedPullsCount,
+      killsCount: verifyRes.serverReport.killsCount ?? killsInSelection,
       sizeBytes: inspected.sizeBytes,
       reportUrl: `${SITE_BASE_URL}/report/${encodeURIComponent(confirmedId)}`,
       uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -2078,8 +2139,23 @@ ipcMain.handle('app:upload-log-file', async (_event, payload) => {
     appSettings.recentUploads = [record, ...existingUploads].slice(0, 20);
     saveSettings(appSettings);
 
-    mainWindow?.webContents.send('upload:progress', { percent: 100, stage: 'Upload complete!' });
-    return { success: true, report: record };
+    mainWindow?.webContents.send('upload:progress', {
+      percent: 100,
+      stage:
+        omittedPullsCount > 0
+          ? `Upload complete (${acceptedPullsCount} fights saved, ${omittedPullsCount} omitted due to 250-fight limit).`
+          : 'Upload complete!',
+    });
+    return {
+      success: true,
+      report: record,
+      acceptedPullsCount,
+      omittedPullsCount,
+      warning:
+        omittedPullsCount > 0
+          ? `Only the first ${acceptedPullsCount} fights were saved (${omittedPullsCount} omitted due to the 250-fight per-report limit).`
+          : undefined,
+    };
   } catch (err) {
     return { success: false, error: err instanceof Error ? err.message : 'Manual upload failed.' };
   }
@@ -2102,6 +2178,9 @@ ipcMain.handle('watcher:update-session-name', (_event, sessionName) => {
 });
 
 ipcMain.handle('app:split-log-file', (_event, filePath) => {
+  if (isEncounterInProgress) {
+    return { success: false, error: 'Cannot split the combat log while an encounter is in progress. Wait for the fight to finish.' };
+  }
   const target = filePath || appSettings.logPath;
   if (!isAllowedCombatLogPath(target)) {
     return { success: false, error: 'Split is only allowed on WoWCombatLog*.txt files inside your configured Logs folder.' };
@@ -2110,6 +2189,9 @@ ipcMain.handle('app:split-log-file', (_event, filePath) => {
 });
 
 ipcMain.handle('app:purge-log-file', (_event, filePath) => {
+  if (isEncounterInProgress) {
+    return { success: false, error: 'Cannot purge the combat log while an encounter is in progress. Wait for the fight to finish.' };
+  }
   const target = filePath || appSettings.logPath;
   if (!isAllowedCombatLogPath(target)) {
     return { success: false, error: 'Purge is only allowed on WoWCombatLog*.txt files inside your configured Logs folder.' };

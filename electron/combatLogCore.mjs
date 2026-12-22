@@ -352,6 +352,9 @@ export function createCombatLogParser(options = {}) {
     for (const ref of ch.pullRefs) {
       ref.timed = success;
       ref.keystoneLevel = keystoneLevel;
+      if (options.onPull) {
+        options.onPull(ref);
+      }
     }
 
     const players = Array.from(ch.players.values())
@@ -2076,6 +2079,10 @@ export function createCombatLogParser(options = {}) {
       parserVersion: 6,
     };
     if (activeChallenge && pull.difficulty === 'Mythic+') {
+      // Explicit pending timer state until CHALLENGE_MODE_END finalizes timed = true | false
+      if (builtPull.timed === undefined) {
+        builtPull.timed = null;
+      }
       for (const p of players) {
         const cp = getChallengePlayer(p.guid);
         if (cp) {

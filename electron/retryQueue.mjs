@@ -208,7 +208,7 @@ export function createRetryQueue({
           break;
         }
 
-        if (status === 400 || status === 403 || status === 413) {
+        if (status === 400 || status === 403 || status === 404 || status === 409 || status === 413 || status === 422) {
           items = items.filter((x) => !isSameInstance(x));
           deleteReplaySidecar(currentStored);
           persist();
@@ -216,7 +216,18 @@ export function createRetryQueue({
           continue;
         }
 
-        // 5xx or network error -> keep item + replay sidecar, back off and retry later
+        // 5xx or network error -> track attempts; skip poisoned item after maxAttempts so the queue never blocks forever
+        const maxAttempts = Number(options.maxAttempts || 5);
+        currentStored._attempts = Number(currentStored._attempts || 0) + 1;
+        if (currentStored._attempts >= maxAttempts) {
+          items = items.filter((x) => !isSameInstance(x));
+          deleteReplaySidecar(currentStored);
+          persist();
+          onDrop(current, result?.error || `Dropped after ${maxAttempts} failed attempts (HTTP ${status || 'network'})`);
+          backoffMs = initialBackoffMs;
+          continue;
+        }
+        persist();
         backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
         scheduleRetry();
         break;
