@@ -352,6 +352,7 @@ export function createCombatLogParser(options = {}) {
     for (const ref of ch.pullRefs) {
       ref.timed = success;
       ref.keystoneLevel = keystoneLevel;
+      if (ch.incompleteRun) ref.incompleteRun = true;
       if (options.onPull) {
         options.onPull(ref);
       }
@@ -430,6 +431,7 @@ export function createCombatLogParser(options = {}) {
       isKill: success,
       timed: success,
       isMythicPlusRun: true,
+      incompleteRun: Boolean(ch.incompleteRun),
       keystoneLevel,
       challengeModeId: ch.challengeModeId,
       affixes: ch.affixes,
@@ -446,7 +448,8 @@ export function createCombatLogParser(options = {}) {
       parserVersion: 6,
     };
 
-    const shouldEmit = !options.shouldEmitPull || Boolean(options.shouldEmitPull(runPull.pullNumber, runPull.encounterId));
+    const includeOk = !options.shouldIncludePull || Boolean(options.shouldIncludePull(runPull.pullNumber, runPull.encounterId));
+    const shouldEmit = includeOk && (!options.shouldEmitPull || Boolean(options.shouldEmitPull(runPull.pullNumber, runPull.encounterId)));
     if (shouldEmit) {
       if (options.retainPulls !== false) {
         pulls.push(runPull);
@@ -2213,6 +2216,9 @@ export function createCombatLogParser(options = {}) {
     },
     processLine(line) {
       if (line.length > 20) handleLine(line);
+    },
+    markActiveChallengeIncomplete() {
+      if (activeChallenge) activeChallenge.incompleteRun = true;
     },
     finish() {
       // A log that ends mid-pull: keep it as a wipe unless the caller is selecting encounters by id.

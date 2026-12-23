@@ -212,9 +212,9 @@ if (!gotSingleInstanceLock) {
 // Persistent Settings Path
 const settingsFilePath = path.join(app.getPath('userData'), 'mythiclogs_settings.json');
 
-// Default Settings
+// Default Settings (U19: openAtLogin defaults to false until user opts in)
 const defaultSettings = {
-  openAtLogin: true,
+  openAtLogin: false,
   openMinimized: false,
   minimizeOnClose: true,
   autoLogging: true,
@@ -308,10 +308,44 @@ function saveSettings(settings) {
       // #20: Never write plaintext uploaderToken to disk (keep in memory only if DPAPI unavailable)
       toDisk.uploaderToken = '';
     }
-    fs.writeFileSync(settingsFilePath, JSON.stringify(toDisk, null, 2), 'utf8');
+    // U20: Atomic temp-file + rename so a crash mid-write never corrupts settings.json
+    const tmpPath = `${settingsFilePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(toDisk, null, 2), 'utf8');
+    fs.renameSync(tmpPath, settingsFilePath);
   } catch (err) {
     console.error('Failed to save settings:', err);
   }
+}
+
+// U18: Guard against sending IPC messages to a destroyed BrowserWindow
+function safeSend(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+    try {
+      mainWindow.webContents.send(channel, payload);
+    } catch {
+      // ignore closed window race
+    }
+  }
+}
+
+// U5: Quote-aware CSV splitter matching combatLogCore.mjs so boss names with commas never shift fields
+function splitCsvFields(payload) {
+  const out = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < payload.length; i++) {
+    const ch = payload[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === ',' && !inQuotes) {
+      out.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur);
+  return out;
 }
 
 // #12: Strip decrypted uploaderToken before sending settings to renderer IPC
@@ -1018,6 +1052,7 @@ async function initLiveParser(filePath, primeBytes) {
 
     let lastOpenEncounterOffset = -1;
     let lastZoneLine = '';
+    let lastOpenChallengeLine = '';
 
     if (primeBytes > 0) {
       await new Promise((resolve) => {
@@ -1032,6 +1067,10 @@ async function initLiveParser(filePath, primeBytes) {
               const lineStr = buf.subarray(lineStart, i).toString('utf8');
               if (lineStr.includes('ZONE_CHANGE')) {
                 lastZoneLine = lineStr;
+              } else if (lineStr.includes('CHALLENGE_MODE_START,')) {
+                lastOpenChallengeLine = lineStr;
+              } else if (lineStr.includes('CHALLENGE_MODE_END,')) {
+                lastOpenChallengeLine = '';
               } else if (lineStr.includes('ENCOUNTER_START')) {
                 lastOpenEncounterOffset = offset + lineStart;
               } else if (lineStr.includes('ENCOUNTER_END')) {
@@ -1063,6 +1102,11 @@ async function initLiveParser(filePath, primeBytes) {
 
     livePriming = true;
     if (lastZoneLine) parser.processLine(lastZoneLine);
+    // U13: Recover mid-keystone context if live logging started mid-run, but mark run incomplete (excluded from rankings)
+    if (lastOpenChallengeLine) {
+      parser.processLine(lastOpenChallengeLine);
+      parser.markActiveChallengeIncomplete?.();
+    }
 
     // If a pull was already running when the app launched, parse ONLY from its ENCOUNTER_START offset
     if (lastOpenEncounterOffset >= 0 && lastOpenEncounterOffset < primeBytes) {
@@ -1356,7 +1400,8 @@ function difficultyLabelFromId(diffId) {
   if (clean === '15') return 'Heroic';
   if (clean === '14') return 'Normal';
   if (clean === '17') return 'LFR';
-  return 'Mythic';
+  if (clean === '8') return 'Mythic+';
+  return 'Unknown';
 }
 
 // Read new appended lines and detect encounters
@@ -1407,13 +1452,13 @@ function readNewLines(filePath) {
         if (line.includes('CHALLENGE_MODE_START,')) {
           const spaceIdx = line.indexOf('  ');
           const payload = spaceIdx > 0 ? line.slice(spaceIdx + 2) : line;
-          const parts = payload.replace(/\[[^\]]*\]/, '').split(',');
+          const parts = splitCsvFields(payload.replace(/\[[^\]]*\]/, ''));
           const dungeonName = parts[1]?.replace(/"/g, '').trim() || 'Mythic+ Dungeon';
           const keyLevel = parseInt(parts[4]?.trim() || '0', 10) || 0;
           const label = keyLevel > 0 ? `${dungeonName} (+${keyLevel})` : dungeonName;
           autoSwitchLiveMode('mythic-plus', label);
 
-          mainWindow?.webContents.send('combat:fight-start', {
+          safeSend('combat:fight-start', {
             bossName: label,
             difficulty: 'Mythic+',
             time: new Date().toLocaleTimeString(),
@@ -1431,8 +1476,10 @@ function readNewLines(filePath) {
 
         if (line.includes('ENCOUNTER_START')) {
           isEncounterInProgress = true;
-          const parts = line.split(',');
-          const bossName = parts[2]?.replace(/"/g, '') || 'Unknown Boss';
+          const spaceIdx = line.indexOf('  ');
+          const payload = spaceIdx > 0 ? line.slice(spaceIdx + 2) : line;
+          const parts = splitCsvFields(payload);
+          const bossName = parts[2]?.replace(/"/g, '').trim() || 'Unknown Boss';
           const diffId = parseInt(parts[3]?.trim() || '0', 10) || 0;
           const difficultyText = difficultyLabelFromId(parts[3]);
           if (diffId === 8) {
@@ -1441,7 +1488,7 @@ function readNewLines(filePath) {
             autoSwitchLiveMode('raid', resolveRaidZoneFromBoss(bossName) || bossName);
           }
 
-          mainWindow?.webContents.send('combat:fight-start', {
+          safeSend('combat:fight-start', {
             bossName,
             difficulty: difficultyText,
             time: new Date().toLocaleTimeString(),
@@ -1527,7 +1574,9 @@ async function inspectLogFile(filePath) {
       for (const line of lines) {
         lineCount++;
         if (line.includes('ZONE_CHANGE')) {
-          const zParts = line.split(',');
+          const spaceIdx = line.indexOf('  ');
+          const payload = spaceIdx > 0 ? line.slice(spaceIdx + 2) : line;
+          const zParts = splitCsvFields(payload);
           const candidateZone = zParts[2]?.replace(/"/g, '').trim();
           if (candidateZone && !isIgnoredZoneName(candidateZone)) {
             latestZone = candidateZone;
@@ -1537,7 +1586,7 @@ async function inspectLogFile(filePath) {
           const spaceIdx = line.indexOf('  ');
           const timePart = spaceIdx > 0 ? line.slice(0, spaceIdx).trim() : '';
           const payload = spaceIdx > 0 ? line.slice(spaceIdx + 2) : line;
-          const parts = payload.replace(/\[[^\]]*\]/, '').split(',');
+          const parts = splitCsvFields(payload.replace(/\[[^\]]*\]/, ''));
           const dungeonName = parts[1]?.replace(/"/g, '').trim() || latestZone || 'Mythic+ Dungeon';
           const challengeModeId = parts[3]?.trim() || '0';
           const keystoneLevel = parseInt(parts[4]?.trim() || '0', 10) || 0;
@@ -1556,7 +1605,7 @@ async function inspectLogFile(filePath) {
           const spaceIdx = line.indexOf('  ');
           const timePart = spaceIdx > 0 ? line.slice(0, spaceIdx).trim() : '';
           const payload = spaceIdx > 0 ? line.slice(spaceIdx + 2) : line;
-          const parts = payload.split(',');
+          const parts = splitCsvFields(payload);
           const totalTimeMs = parseInt(parts[4]?.trim() || '0', 10) || 0;
           if (totalTimeMs <= 0) continue; // Ignore Blizzard's zeroed pre-key CHALLENGE_MODE_END
           const success = parts[2]?.trim() === '1';
@@ -1585,7 +1634,7 @@ async function inspectLogFile(filePath) {
           const spaceIdx = line.indexOf('  ');
           const timePart = spaceIdx > 0 ? line.slice(0, spaceIdx).trim() : '';
           const payload = spaceIdx > 0 ? line.slice(spaceIdx + 2) : line;
-          const parts = payload.split(',');
+          const parts = splitCsvFields(payload);
           const bossName = parts[2]?.replace(/"/g, '').trim() || 'Boss Encounter';
           const mappedRaid = resolveRaidZoneFromBoss(bossName);
           if (mappedRaid) {
@@ -1606,7 +1655,7 @@ async function inspectLogFile(filePath) {
           const spaceIdx = line.indexOf('  ');
           const timePart = spaceIdx > 0 ? line.slice(0, spaceIdx).trim() : '';
           const payload = spaceIdx > 0 ? line.slice(spaceIdx + 2) : line;
-          const parts = payload.split(',');
+          const parts = splitCsvFields(payload);
           const bossName = parts[2]?.replace(/"/g, '').trim() || openEncounter?.bossName || 'Boss Encounter';
           const mappedRaid = resolveRaidZoneFromBoss(bossName);
           if (mappedRaid) encounterZone = mappedRaid;
@@ -1787,7 +1836,8 @@ ipcMain.handle('auth:start-bnet', async () => {
       return { ok: false, error: 'Missing device handshake code from server.' };
     }
 
-    const authUrl = `${SITE_BASE_URL}/?desktop_link=${encodeURIComponent(deviceCode)}`;
+    // U9: Only put the short userCode in the browser URL — never expose the secret deviceCode
+    const authUrl = `${SITE_BASE_URL}/?desktop_link=${encodeURIComponent(userCode || '1')}`;
     await shell.openExternal(authUrl);
 
     const startedAt = Date.now();
@@ -1993,7 +2043,18 @@ ipcMain.handle('app:set-minimize-on-close', (_event, enabled) => {
   return { success: true };
 });
 
-ipcMain.handle('app:detect-wow-path', () => {
+ipcMain.handle('app:detect-wow-path', (_event, opts) => {
+  // U6: Do not overwrite a valid user-configured custom path unless explicitly requested
+  const saved = String(appSettings.logPath || '').trim();
+  const force = Boolean(opts && opts.force);
+  if (!force && saved && !isUncPath(saved)) {
+    const savedDir = saved.toLowerCase().endsWith('.txt') || saved.toLowerCase().endsWith('.log') ? path.dirname(saved) : saved;
+    if (fs.existsSync(saved) || fs.existsSync(savedDir)) {
+      const exists = fs.existsSync(saved);
+      const sizeBytes = exists ? fs.statSync(saved).size : 0;
+      return { autoDetected: false, path: saved, exists, folderExists: true, sizeBytes, source: 'Saved Path' };
+    }
+  }
   const result = detectWoWPath();
   if (result.autoDetected && result.path) {
     appSettings.logPath = result.path;
@@ -2240,16 +2301,26 @@ ipcMain.handle('app:clear-recent-uploads', () => {
 ipcMain.handle('app:open-folder', (_event, targetPath) => {
   const resolved = targetPath || appSettings.logPath;
   if (!resolved) return { success: false, error: 'No path configured.' };
-  // #20: Reject UNC network paths (\\server\share)
+  // #20 + U17: Reject UNC paths and restrict folder opening to the configured WoW Logs directory
   if (isUncPath(resolved)) {
     return { success: false, error: 'Network (UNC) paths are not allowed.' };
   }
-  const dir = resolved.toLowerCase().endsWith('.txt') || resolved.toLowerCase().endsWith('.log')
-    ? path.dirname(resolved)
-    : resolved;
-  if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
-    shell.showItemInFolder(resolved);
-    return { success: true, opened: resolved };
+  const configuredDir = path.resolve(
+    (appSettings.logPath || '').toLowerCase().endsWith('.txt') || (appSettings.logPath || '').toLowerCase().endsWith('.log')
+      ? path.dirname(appSettings.logPath)
+      : appSettings.logPath || ''
+  );
+  const absResolved = path.resolve(resolved);
+  const rel = path.relative(configuredDir, absResolved);
+  if (configuredDir && (rel.startsWith('..') || path.isAbsolute(rel))) {
+    return { success: false, error: 'Opening folders outside your configured WoW Logs directory is not allowed.' };
+  }
+  const dir = absResolved.toLowerCase().endsWith('.txt') || absResolved.toLowerCase().endsWith('.log')
+    ? path.dirname(absResolved)
+    : absResolved;
+  if (fs.existsSync(absResolved) && fs.statSync(absResolved).isFile()) {
+    shell.showItemInFolder(absResolved);
+    return { success: true, opened: absResolved };
   }
   if (fs.existsSync(dir)) {
     shell.openPath(dir);
@@ -2270,13 +2341,36 @@ ipcMain.handle('updater:install', async () => {
   return performSafeUpdateInstall({ fromTray: false });
 });
 
+const ALLOWED_EXTERNAL_HOSTS = new Set([
+  'mythiclogs.com',
+  'www.mythiclogs.com',
+  'mythicpass.com',
+  'www.mythicpass.com',
+  'mythicranked.com',
+  'www.mythicranked.com',
+  'mythicrecruit.com',
+  'www.mythicrecruit.com',
+  'mythiccheck.com',
+  'www.mythiccheck.com',
+  'mythichunt.com',
+  'www.mythichunt.com',
+  'github.com',
+  'discord.gg',
+  'discord.com',
+]);
+
 ipcMain.handle('app:open-external', (_event, url) => {
-  // #20: Allow https:// external URLs only
-  if (typeof url === 'string' && url.startsWith('https://')) {
-    shell.openExternal(url);
+  // #20 + U17: Allow only trusted https:// hosts
+  if (typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    if (!ALLOWED_EXTERNAL_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+    shell.openExternal(parsed.toString());
     return true;
+  } catch {
+    return false;
   }
-  return false;
 });
 
 ipcMain.on('window:minimize', () => {

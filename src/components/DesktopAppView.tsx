@@ -287,10 +287,17 @@ export const DesktopAppView: React.FC = () => {
   const [manualMessage, setManualMessage] = useState<{ type: 'ok' | 'err'; text: string; url?: string } | null>(null);
   const [updateState, setUpdateState] = useState<UpdateStatePayload>({
     status: 'idle',
-    currentVersion: '2.5.7',
+    currentVersion: '2.6.6',
     version: null,
     percent: 0,
     error: null,
+  });
+  const [startupTipDismissed, setStartupTipDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ml_startup_tip_dismissed') === '1';
+    } catch {
+      return false;
+    }
   });
 
   useEffect(() => {
@@ -966,6 +973,39 @@ export const DesktopAppView: React.FC = () => {
           </div>
         </div>
       </header>
+
+      {/* U19: One-time opt-in prompt for Start with Windows (never enabled silently) */}
+      {!openAtLogin && !startupTipDismissed && (
+        <div className="bg-amber-500/10 border-b border-amber-500/25 px-4 py-1.5 flex items-center justify-between gap-3 shrink-0">
+          <span className="text-[11px] text-amber-200/95 truncate">
+            <strong className="font-bold text-amber-300">Tip:</strong> Enable <strong>Start with Windows</strong> so MythicLogs is always ready for raid night.
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={async () => {
+                setOpenAtLogin(true);
+                setStartupTipDismissed(true);
+                try { localStorage.setItem('ml_startup_tip_dismissed', '1'); } catch {}
+                await getElectron()?.setStartupSettings?.(true, openMinimized);
+              }}
+              className="px-2.5 py-0.5 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 text-[10px] font-black cursor-pointer transition-colors"
+            >
+              Enable
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setStartupTipDismissed(true);
+                try { localStorage.setItem('ml_startup_tip_dismissed', '1'); } catch {}
+              }}
+              className="px-2 py-0.5 rounded-md text-[10px] font-semibold text-zinc-400 hover:text-zinc-200 cursor-pointer"
+            >
+              Not now
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* ===================================================================== */}
       {/* MODERN 2-COLUMN BODY (Slim Left Rail + Spacious Main Workspace)       */}

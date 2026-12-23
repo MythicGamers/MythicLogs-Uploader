@@ -13,7 +13,7 @@ Download the latest Windows 64-bit installer directly from GitHub Releases:
 
 - **Read-Only Combat Log Watcher**: Tails `WoWCombatLog.txt` without injecting DLLs, reading game memory, or interacting with `Wow.exe` (100% Blizzard ToS compliant).
 - **Pull-by-Pull Live Streaming**: Automatically parses encounters (including Boss & Add Aggro/Taunt timelines, Omnium Folio runes, and multi-phase `P1`/`P2`/`P3` wipes) and streams them to [mythiclogs.com](https://mythiclogs.com).
-- **Automated Log Splitting**: Archives processed combat logs into timestamped folders to prevent WoW disk-write stutter.
+- **One-Click Log Splitting**: Archives processed combat logs into timestamped files on demand to prevent WoW disk-write stutter.
 - **OS-Encrypted Credentials**: Battle.net uploader tokens are encrypted at rest via Windows DPAPI (`safeStorage`).
 - **Raid-Safe Auto-Updater**: Checks GitHub Releases in the background and prompts to **Restart & Install** between pulls.
 
