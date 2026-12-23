@@ -287,11 +287,12 @@ export const DesktopAppView: React.FC = () => {
   const [manualMessage, setManualMessage] = useState<{ type: 'ok' | 'err'; text: string; url?: string } | null>(null);
   const [updateState, setUpdateState] = useState<UpdateStatePayload>({
     status: 'idle',
-    currentVersion: '2.6.6',
+    currentVersion: '2.6.7',
     version: null,
     percent: 0,
     error: null,
   });
+  const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
   const [startupTipDismissed, setStartupTipDismissed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('ml_startup_tip_dismissed') === '1';
@@ -325,10 +326,17 @@ export const DesktopAppView: React.FC = () => {
   };
 
   const handleInstallUpdate = async () => {
-    const api = getElectron();
-    const res = await api?.installUpdate?.();
-    if (res && !res.ok && res.error) {
-      setUpdateState((prev) => ({ ...prev, error: res.error || 'Unable to install update right now.' }));
+    if (isInstallingUpdate) return;
+    setIsInstallingUpdate(true);
+    try {
+      const api = getElectron();
+      const res = await api?.installUpdate?.();
+      if (res && !res.ok && res.error) {
+        setIsInstallingUpdate(false);
+        setUpdateState((prev) => ({ ...prev, error: res.error || 'Unable to install update right now.' }));
+      }
+    } catch {
+      setIsInstallingUpdate(false);
     }
   };
 
@@ -1253,10 +1261,11 @@ export const DesktopAppView: React.FC = () => {
               {updateState.status === 'downloaded' ? (
                 <button
                   onClick={handleInstallUpdate}
-                  className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-black text-xs transition-colors cursor-pointer"
+                  disabled={isInstallingUpdate}
+                  className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-zinc-950 font-black text-xs transition-colors cursor-pointer"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span>Restart &amp; Install</span>
+                  <RefreshCw className={`h-3.5 w-3.5 ${isInstallingUpdate ? 'animate-spin' : ''}`} />
+                  <span>{isInstallingUpdate ? 'Launching Installer...' : 'Restart & Install'}</span>
                 </button>
               ) : (
                 <div className="w-full sm:w-36 h-2 rounded-full bg-black/40 overflow-hidden shrink-0">

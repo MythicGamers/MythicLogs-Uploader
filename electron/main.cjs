@@ -3,7 +3,7 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 const fs = require('fs');
 const crypto = require('crypto');
-const { execSync } = require('child_process');
+const { execSync, spawn } = require('child_process');
 
 let autoUpdater = null;
 try {
@@ -36,6 +36,8 @@ let updateState = {
   version: null,
   percent: 0,
   error: null,
+  downloadedFile: null,
+  expectedSha512: null,
 };
 
 function broadcastUpdateState(patch) {
@@ -82,11 +84,18 @@ function initAutoUpdater() {
       (Array.isArray(info?.files) && info.files[0]?.sha512) ||
       info?.sha512 ||
       null;
+    const downloadedFile =
+      (typeof info?.downloadedFile === 'string' && info.downloadedFile) ||
+      autoUpdater?.downloadedUpdateHelper?.file ||
+      autoUpdater?.downloadedUpdateHelper?._file ||
+      autoUpdater?.installerPath ||
+      null;
     broadcastUpdateState({
       status: 'downloaded',
       version: nextVer,
       percent: 100,
       error: null,
+      downloadedFile,
       expectedSha512: expectedSha512 ? String(expectedSha512).trim() : null,
     });
     try {
@@ -749,10 +758,32 @@ async function performSafeUpdateInstall({ fromTray = false } = {}) {
     }
     // Wait briefly for any queued upload chain to settle (max 5s)
     await Promise.race([liveUploadChain.catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
-    const cachedInstallerPath =
+
+    // Resolve the downloaded NSIS installer path from update-downloaded event, helper internals, or pending cache folder
+    let cachedInstallerPath =
+      updateState.downloadedFile ||
       autoUpdater?.downloadedUpdateHelper?.file ||
+      autoUpdater?.downloadedUpdateHelper?._file ||
       autoUpdater?.installerPath ||
       null;
+
+    if ((!cachedInstallerPath || !fs.existsSync(cachedInstallerPath)) && process.platform === 'win32') {
+      const localAppData = process.env.LOCALAPPDATA || '';
+      const pendingDir = localAppData ? path.join(localAppData, 'mythiclogs-uploader-updater', 'pending') : '';
+      if (pendingDir && fs.existsSync(pendingDir)) {
+        try {
+          const exes = fs
+            .readdirSync(pendingDir)
+            .filter((f) => f.toLowerCase().endsWith('.exe'))
+            .map((f) => {
+              const full = path.join(pendingDir, f);
+              return { full, mtime: fs.statSync(full).mtimeMs };
+            })
+            .sort((a, b) => b.mtime - a.mtime);
+          if (exes.length > 0) cachedInstallerPath = exes[0].full;
+        } catch {}
+      }
+    }
 
     // Re-verify the downloaded installer's SHA-512 hash immediately before launching it
     if (cachedInstallerPath && fs.existsSync(cachedInstallerPath) && updateState.expectedSha512) {
@@ -771,37 +802,62 @@ async function performSafeUpdateInstall({ fromTray = false } = {}) {
       }
     }
 
-    isQuitting = true;
     stopBnetPolling();
     stopWatcher();
+
+    // Launch the NSIS installer FIRST — BEFORE closing the window or exiting Electron!
+    // Closing mainWindow before shell.openPath triggers Electron's default window-all-closed -> app.quit()
+    // which previously killed the process before the installer could spawn.
+    if (process.platform === 'win32' && cachedInstallerPath && fs.existsSync(cachedInstallerPath)) {
+      let launched = false;
+      try {
+        const openErr = await shell.openPath(cachedInstallerPath);
+        if (!openErr) launched = true;
+      } catch {}
+
+      if (!launched) {
+        try {
+          const child = spawn('cmd.exe', ['/c', 'start', '""', cachedInstallerPath], {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          child.unref();
+          launched = true;
+        } catch (spawnErr) {
+          console.error('Fallback installer spawn failed:', spawnErr);
+        }
+      }
+
+      if (launched) {
+        isQuitting = true;
+        if (tray) {
+          try { tray.destroy(); } catch {}
+          tray = null;
+        }
+        setTimeout(() => {
+          app.exit(0);
+        }, 400);
+        return { ok: true };
+      }
+    }
+
+    // Fallback: let electron-updater handle quitAndInstall WITHOUT pre-closing mainWindow
+    isQuitting = true;
     if (tray) {
       try { tray.destroy(); } catch {}
       tray = null;
     }
-
-    // On Windows, unsigned NSIS installers in Program Files can be silently blocked by spawn/elevate.exe.
-    // Launching the downloaded NSIS installer directly via shell.openPath uses native ShellExecuteW (clean UAC)
-    // and falls back to autoUpdater.quitAndInstall if no cached path is exposed.
-    setImmediate(async () => {
-      app.removeAllListeners('window-all-closed');
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.removeAllListeners('close');
-        mainWindow.close();
-      }
-      if (process.platform === 'win32' && cachedInstallerPath && fs.existsSync(cachedInstallerPath)) {
-        try {
-          const openErr = await shell.openPath(cachedInstallerPath);
-          if (!openErr) {
-            app.exit(0);
-            return;
-          }
-        } catch {}
-      }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.removeAllListeners('close');
+    }
+    setImmediate(() => {
       try {
         autoUpdater.quitAndInstall(false, true);
       } catch (err) {
         console.error('quitAndInstall failed:', err);
-        app.quit();
+        shell.openExternal('https://github.com/MythicGamers/MythicLogs-Uploader/releases/latest/download/MythicLogs-Uploader-Setup.exe');
+        app.exit(0);
       }
     });
     return { ok: true };
