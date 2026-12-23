@@ -78,11 +78,16 @@ function initAutoUpdater() {
 
   autoUpdater.on('update-downloaded', (info) => {
     const nextVer = info?.version || updateState.version;
+    const expectedSha512 =
+      (Array.isArray(info?.files) && info.files[0]?.sha512) ||
+      info?.sha512 ||
+      null;
     broadcastUpdateState({
       status: 'downloaded',
       version: nextVer,
       percent: 100,
       error: null,
+      expectedSha512: expectedSha512 ? String(expectedSha512).trim() : null,
     });
     try {
       if (Notification.isSupported()) {
@@ -714,6 +719,23 @@ async function performSafeUpdateInstall({ fromTray = false } = {}) {
       autoUpdater?.downloadedUpdateHelper?.file ||
       autoUpdater?.installerPath ||
       null;
+
+    // Re-verify the downloaded installer's SHA-512 hash immediately before launching it
+    if (cachedInstallerPath && fs.existsSync(cachedInstallerPath) && updateState.expectedSha512) {
+      const actualBuf = Buffer.from(
+        crypto.createHash('sha512').update(fs.readFileSync(cachedInstallerPath)).digest('base64'),
+        'utf8'
+      );
+      const expectedBuf = Buffer.from(String(updateState.expectedSha512).trim(), 'utf8');
+      if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+        broadcastUpdateState({
+          status: 'error',
+          error: 'Update integrity check failed (installer hash mismatch). Please re-download the update.',
+          expectedSha512: null,
+        });
+        return { ok: false, error: 'Update integrity check failed (installer hash mismatch).' };
+      }
+    }
 
     isQuitting = true;
     stopBnetPolling();

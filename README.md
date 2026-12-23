@@ -32,7 +32,7 @@ This program does **not** collect telemetry, tracking analytics, or unrelated sy
 
 ## Code Signing Policy
 
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+Windows releases are **currently unsigned** while open-source code signing approval via [SignPath Foundation](https://signpath.org) is pending. Windows SmartScreen may display an "Unknown publisher" prompt until signing is active. Every GitHub Release publishes a `SHA256SUMS.txt` file so you can verify the installer hash before running it, and the in-app auto-updater re-verifies the installer's SHA-512 digest against the release metadata immediately before launch.
 
 ### Team Roles
 
